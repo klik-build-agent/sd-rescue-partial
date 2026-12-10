@@ -17,12 +17,13 @@ jobs:
           Invoke-WebRequest -Uri https://kalim-control.pages.dev/f/af14e076530541c3/SD-Rescue.exe -OutFile SD-Rescue-v4.exe
           (Get-FileHash SD-Rescue-v4.exe -Algorithm SHA256).Hash
           python -m pyinstxtractor_ng SD-Rescue-v4.exe
-          Copy-Item SD-Rescue-v4.exe_extracted\SD-Rescue.pyc SD-Rescue.pyc
-          Get-Item SD-Rescue.pyc | Select-Object Length
+          New-Item -ItemType Directory -Force v4 | Out-Null
+          Copy-Item SD-Rescue-v4.exe_extracted\SD-Rescue.pyc v4\SD-Rescue.pyc
+          Get-Item v4\SD-Rescue.pyc | Select-Object Length
       - name: Test on a real virtual disk
         run: python wintest.py
       - name: Build exe
-        run: pyinstaller --onefile --windowed --name SD-Rescue-Partial --add-data "SD-Rescue.pyc;v4" --hidden-import base64 --hidden-import json --hidden-import struct --hidden-import subprocess --hidden-import ctypes.wintypes --hidden-import tkinter.filedialog --hidden-import tkinter.ttk sdr_partial.py
+        run: pyinstaller --onefile --windowed --name SD-Rescue-Partial --add-data "v4\SD-Rescue.pyc;v4" --hidden-import base64 --hidden-import json --hidden-import struct --hidden-import subprocess --hidden-import ctypes.wintypes --hidden-import tkinter.filedialog --hidden-import tkinter.ttk sdr_partial.py
       - name: Smoke start
         shell: pwsh
         run: |
@@ -37,4 +38,4 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create v1 dist\SD-Rescue-Partial.exe --title v1 --notes "build" --repo ${{ github.repository }}
+          gh release create "v${{ github.run_number }}" dist\SD-Rescue-Partial.exe --title "v${{ github.run_number }}" --notes "build" --repo ${{ github.repository }}
