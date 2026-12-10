@@ -622,6 +622,7 @@ def scan_lost(rd, ss, length, parts, stop, log, progress=None, full=True):
                 if start >= 0:
                     prim = identify_boot(rd.read(start * ss, ss), ss)
                     if inside(lba_b) and inside(start):
+                        i = data.find(b'NTFS    ', i + 1)
                         continue
                     match = next((pp for pp in parts if abs(pp['start'] - start) < 2048), None)
                     if match is not None and ident[1] > match['sectors'] + 16:
