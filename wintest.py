@@ -156,6 +156,120 @@ assert ok == 'True', 'restored partition does not open'
 sh("Dismount-DiskImage -ImagePath C:\\t2.vhd")
 print('PHASE2 OK')
 
+# PHASE 3: winprobe diagnostics helpers
+sh("Mount-DiskImage -ImagePath C:\\t2.vhd")
+time.sleep(4)
+num3 = int(sh("(Get-DiskImage -ImagePath C:\\t2.vhd | Get-Disk).Number"))
+letter3 = sh("(Get-Partition -DiskNumber %d -PartitionNumber 1 | Get-Volume).DriveLetter" % num3)
+print('phase3 disk', num3, 'letter', letter3)
+assert letter3, 'no drive letter after remount'
+import winprobe
+sigs = winprobe.list_signatures()
+print('signatures:', sigs)
+assert isinstance(sigs, dict) and num3 in sigs, 'test disk signature missing'
+lb = winprobe.letter_boot(letter3)
+print('letter_boot:', None if lb is None else (lb[3:11], len(lb)))
+assert lb and lb[3:11] == b'NTFS    ', 'letter_boot did not return the NTFS boot sector'
+nd = winprobe.nodrives_policy()
+print('nodrives_policy:', nd)
+assert nd is None or isinstance(nd, int), 'nodrives_policy unexpected type'
+sh("Dismount-DiskImage -ImagePath C:\\t2.vhd")
+print('PHASE3 OK')
+
+
+# PHASE 4: reformatted-small scenario on real Windows.
+# Big NTFS full of documents, then the table entry is shrunk to 32MB (like the friend's disk).
+# The tool must find the original filesystem via the backup boot sector at the end of the disk,
+# copy the documents read-only with names and folders, and then restoring the entry length
+# (on this test disk only) must make Windows mount the full filesystem again.
+script4 = ('create vdisk file=C:\\t3.vhd maximum=600 type=fixed\n'
+           'select vdisk file=C:\\t3.vhd\nattach vdisk\n'
+           'create partition primary\nformat fs=ntfs quick label=BIG\nassign letter=W\n')
+open('C:\\dp4.txt', 'w').write(script4)
+print(subprocess.run(['diskpart', '/s', 'C:\\dp4.txt'], capture_output=True, text=True).stdout)
+num4 = int(sh("(Get-DiskImage -ImagePath C:\\t3.vhd | Get-Disk).Number"))
+docs4 = {}
+os.makedirs('W:\\מסמכי עבודה', exist_ok=True)
+os.makedirs('W:\\תיקייה', exist_ok=True)
+for rel, sz in [('מסמכי עבודה\\חוזה.docx', 21000), ('מסמכי עבודה\\הצעה.pdf', 9000), ('תיקייה\\קובץ.txt', 700)]:
+    data = os.urandom(sz)
+    with open('W:\\' + rel, 'wb') as f:
+        f.write(data); f.flush(); os.fsync(f.fileno())
+    docs4[hashlib.sha1(data).hexdigest()] = rel.replace('\\', '/')
+time.sleep(2)
+sh("Dismount-DiskImage -ImagePath C:\\t3.vhd")
+with open('C:\\t3.vhd', 'r+b') as vf:
+    sec0_4 = vf.read(512)
+    slot4 = next(i for i in range(4) if sec0_4[446 + 16*i + 4] == 7)
+    orig_sectors4 = int.from_bytes(sec0_4[446 + 16*slot4 + 12: 446 + 16*slot4 + 16], 'little')
+    start4 = int.from_bytes(sec0_4[446 + 16*slot4 + 8: 446 + 16*slot4 + 12], 'little')
+    vf.seek(0); vf.write(pe.mbr_extend_entry(sec0_4, slot4, 65536)); vf.flush(); os.fsync(vf.fileno())
+print('shrunk entry: slot', slot4, 'start', start4, 'orig sectors', orig_sectors4)
+sh("Mount-DiskImage -ImagePath C:\\t3.vhd")
+time.sleep(4)
+num4 = int(sh("(Get-DiskImage -ImagePath C:\\t3.vhd | Get-Disk).Number"))
+disk4 = [d for d in v4.list_disks() if d['Number'] == num4][0]
+path4 = disk4['Path']; ss4 = disk4['SectorSize']; size4 = disk4['Size']
+fh4 = v4.open_raw_disk(path4, ss4, False)
+rd4 = pe.Reader(fh4, size4, ss4)
+logs4 = []
+f4 = pe.analyze(rd4, ss4, size4, logs4.append, lambda: False)
+print('phase4 verdict:', f4['verdict'][1])
+cands4 = pe.scan_lost(rd4, ss4, size4, f4['parts'], lambda: False, logs4.append, lambda *a: None, full=False)
+bak4 = [c for c in cands4 if c.get('from_backup')]
+assert bak4, 'no backup-boot candidate on phase4 disk'
+c4 = bak4[0]
+assert abs(c4['lba'] - start4) < 2048 and abs(c4['sectors'] - orig_sectors4) < 2048, (c4['lba'], start4, c4['sectors'], orig_sectors4)
+print('phase4 candidate matches original partition:', c4['lba'], c4['sectors'])
+vol4 = pn.Volume(rd4, ss4, c4['lba'], boot=c4['boot'])
+shutil.rmtree('C:\\out4', ignore_errors=True)
+st4 = pn.extract(vol4, 'C:\\out4', lambda s: print(s), lambda: False, lambda *a: None)
+print(st4)
+got4 = {}
+for root_, _, files_ in os.walk('C:\\out4'):
+    for n in files_:
+        if n == '_sd-rescue-resume.jsonl':
+            continue
+        full = os.path.join(root_, n)
+        rel = os.path.relpath(full, 'C:\\out4').replace(os.sep, '/')
+        got4[hashlib.sha1(open(full, 'rb').read()).hexdigest()] = rel
+match4 = [h for h in docs4 if h in got4]
+print('phase4 documents recovered:', len(match4), 'of', len(docs4))
+assert len(match4) == len(docs4), 'phase4 extract missing documents'
+for h, rel in docs4.items():
+    assert got4.get(h) == rel, (h, rel, got4.get(h))
+st4b = pn.extract(vol4, 'C:\\out4', lambda s: None, lambda: False, lambda *a: None)
+assert st4b['copied'] == 0 and st4b.get('existing') == len(docs4), st4b
+print('phase4 resume:', st4b)
+# restore the entry length on this test disk only, then Windows must mount the full filesystem
+fh4.close()
+fhw4 = v4.open_raw_disk(path4, ss4, True)
+fhw4.seek(0); sec0_now = fhw4.read(512)
+fhw4.seek(0); fhw4.write(pe.mbr_extend_entry(sec0_now, slot4, orig_sectors4)); fhw4.flush()
+try:
+    os.fsync(fhw4.fileno())
+except Exception as e:
+    print('fsync:', e)
+fhw4.close()
+sh("Dismount-DiskImage -ImagePath C:\\t3.vhd")
+time.sleep(2)
+sh("Mount-DiskImage -ImagePath C:\\t3.vhd")
+time.sleep(4)
+num4b = int(sh("(Get-DiskImage -ImagePath C:\\t3.vhd | Get-Disk).Number"))
+letter4 = sh("(Get-Partition -DiskNumber %d -PartitionNumber 1 | Get-Volume).DriveLetter" % num4b)
+size4b = sh("(Get-Partition -DiskNumber %d -PartitionNumber 1).Size" % num4b)
+print('after restore: letter', letter4, 'partition size', size4b)
+assert letter4, 'no letter after restore'
+ok4 = True
+for rel in docs4.values():
+    r = sh("Test-Path '%s:\\%s'" % (letter4, rel.replace('/', '\\')))
+    print(rel, '->', r)
+    ok4 = ok4 and r == 'True'
+print('documents visible in Windows after restore:', ok4)
+assert ok4, 'restored filesystem not fully visible in Windows'
+sh("Dismount-DiskImage -ImagePath C:\\t3.vhd")
+print('PHASE4 OK')
+
 # GUI construct test
 import tkinter as tk
 root = tk.Tk(); app = sp.App(root); root.update(); print('App built, disks:', len(app.disks)); root.destroy()
