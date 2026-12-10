@@ -1,5 +1,6 @@
 """Real-Windows test: VHD disk, v4 raw disk reader, engine analyze + carve."""
 import os, subprocess, sys, io, random, hashlib, shutil, time
+sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 sys.path.insert(0, '.')
 import sdr_partial as sp
 from PIL import Image
