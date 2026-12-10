@@ -124,3 +124,75 @@ def list_disks_robust(max_n=24, timeout=8.0):
                     'Letters': ','.join(sorted(per_disk_letters.get(n, []))), 'State': state or 'hung', 'Hung': hung,
                     'Removable': bool(r.get('removable'))})
     return out
+
+
+def _read_sector0(number, res):
+    k = _k32()
+    h = k.CreateFileW('\\\\.\\PhysicalDrive%d' % number, 0x80000000, 3, None, 3, 0, None)
+    if h is None or h == ctypes.c_void_p(-1).value:
+        return
+    try:
+        buf = ctypes.create_string_buffer(512)
+        got = wintypes.DWORD(0)
+        ok = k.ReadFile(h, buf, 512, ctypes.byref(got), None) if hasattr(k, 'ReadFile') else 0
+        if ok and got.value == 512:
+            res['sig'] = '%08X' % struct.unpack_from('<I', buf.raw, 440)[0]
+            res['mbr'] = buf.raw[510:512] == b'\x55\xaa'
+    finally:
+        k.CloseHandle(h)
+
+
+def list_signatures(max_n=24, timeout=8.0):
+    """Disk signatures (MBR offset 440) for every present disk; hung reads are skipped."""
+    probes, threads = {}, []
+    for n in range(max_n):
+        r = {}
+        probes[n] = r
+        t = threading.Thread(target=lambda n=n, r=r: _read_sector0(n, r), daemon=True)
+        t.start()
+        threads.append(t)
+    import time
+    end = time.time() + timeout
+    for t in threads:
+        t.join(max(end - time.time(), 0.05))
+    return {n: r['sig'] for n, r in probes.items() if r.get('sig') and r.get('mbr')}
+
+
+def letter_boot(letter, timeout=6.0):
+    """Read the first 512 bytes of a mounted volume letter, with a timeout. Returns bytes or None."""
+    box = []
+
+    def w():
+        try:
+            h = os.open('\\\\.\\%s:' % letter, os.O_RDONLY | os.O_BINARY)
+            try:
+                box.append(os.read(h, 512))
+            finally:
+                os.close(h)
+        except Exception:
+            box.append(None)
+    t = threading.Thread(target=w, daemon=True)
+    t.start()
+    t.join(timeout)
+    return box[0] if box else None
+
+
+def nodrives_policy():
+    """Letters hidden from Explorer by the NoDrives / NoViewOnDrive policy. Returns a set of letters."""
+    out = set()
+    try:
+        import winreg
+        for val in ('NoDrives', 'NoViewOnDrive'):
+            try:
+                key = winreg.OpenKey(winreg.HKEY_CURRENT_USER,
+                                     r'Software\\Microsoft\\Windows\\CurrentVersion\\Policies\\Explorer')
+                mask, _ = winreg.QueryValueEx(key, val)
+                winreg.CloseKey(key)
+                for i in range(26):
+                    if mask & (1 << i):
+                        out.add(chr(65 + i))
+            except OSError:
+                pass
+    except Exception:
+        pass
+    return out
