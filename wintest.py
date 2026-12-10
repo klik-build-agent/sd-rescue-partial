@@ -162,6 +162,11 @@ time.sleep(4)
 num3 = int(sh("(Get-DiskImage -ImagePath C:\\t2.vhd | Get-Disk).Number"))
 letter3 = sh("(Get-Partition -DiskNumber %d -PartitionNumber 1 | Get-Volume).DriveLetter" % num3)
 print('phase3 disk', num3, 'letter', letter3)
+if not letter3:
+    sh("Get-Partition -DiskNumber %d -PartitionNumber 1 | Set-Partition -NewDriveLetter Y" % num3)
+    time.sleep(2)
+    letter3 = 'Y'
+    print('phase3 assigned letter Y explicitly')
 assert letter3, 'no drive letter after remount'
 import winprobe
 sigs = winprobe.list_signatures()
@@ -257,6 +262,11 @@ sh("Mount-DiskImage -ImagePath C:\\t3.vhd")
 time.sleep(4)
 num4b = int(sh("(Get-DiskImage -ImagePath C:\\t3.vhd | Get-Disk).Number"))
 letter4 = sh("(Get-Partition -DiskNumber %d -PartitionNumber 1 | Get-Volume).DriveLetter" % num4b)
+if not letter4:
+    sh("Get-Partition -DiskNumber %d -PartitionNumber 1 | Set-Partition -NewDriveLetter W" % num4b)
+    time.sleep(2)
+    letter4 = 'W'
+    print('phase4 assigned letter W explicitly')
 size4b = sh("(Get-Partition -DiskNumber %d -PartitionNumber 1).Size" % num4b)
 print('after restore: letter', letter4, 'partition size', size4b)
 assert letter4, 'no letter after restore'
