@@ -247,8 +247,10 @@ def open_partial_window(app, v4):
         if disk.get('image'):
             fh = open(disk['image'], 'rb', buffering=0)
             length = disk.get('Size') or os.path.getsize(disk['image'])
-            ss = 512
+            ss = pe.detect_image_ss(fh, length)
+            fh.seek(0)
             rd = pe.Reader(fh, length, ss)
+            log('גודל סקטור שזוהה באימג\u05f3: %d' % ss)
             return fh, length, rd, ss
         ss = int(disk.get('Sector') or 512)
         path = v4.device_path(disk['Number'])
@@ -557,7 +559,28 @@ def open_partial_window(app, v4):
         except Exception as e:
             verdict('stop', 'לא הצלחתי לשמור גיבוי', 'לא כותבים בלי גיבוי. %s' % e)
             return
-        target_desc = ('קובץ האימג\u05f3 %s' % disk['image']) if disk.get('image') else ('דיסק מספר %d' % disk['Number'])
+        workcopy = None
+        if disk.get('image'):
+            verdict('info', 'מכין עותק עבודה של האימג\u05f3...', 'השחזור כותב רק לעותק עבודה נפרד. האימג\u05f3 המקורי נשמר ללא שינוי.')
+            workcopy = filedialog.asksaveasfilename(parent=win, title=he('איפה לשמור את עותק העבודה של האימג\u05f3'),
+                                                    initialfile=os.path.basename(disk['image']).replace('.img', '-עותק.img'),
+                                                    defaultextension='.img')
+            if not workcopy:
+                verdict('info', 'השחזור בוטל', 'לא נכתב כלום. האימג\u05f3 המקורי לא שונה.')
+                return
+            if os.path.abspath(workcopy) == os.path.abspath(disk['image']):
+                verdict('stop', 'עותק העבודה חייב להיות קובץ אחר', 'השחזור לא כותב לאימג\u05f3 המקורי. בחר שם או מיקום אחר לעותק העבודה.')
+                return
+            try:
+                log('מעתיק את האימג\u05f3 לעותק עבודה: %s' % workcopy)
+                with open(disk['image'], 'rb') as src, open(workcopy, 'wb') as dst:
+                    shutil.copyfileobj(src, dst, 4 * 1024 * 1024)
+                    dst.flush(); os.fsync(dst.fileno())
+            except Exception as e:
+                verdict('stop', 'יצירת עותק העבודה נכשלה', str(e))
+                return
+            log('עותק עבודה מוכן. הרשומה תיכתב אליו בלבד.')
+        target_desc = ('עותק העבודה %s' % workcopy) if disk.get('image') else ('דיסק מספר %d' % disk['Number'])
         after_line = ('אחרי הכתיבה אפשר לבדוק את האימג\u05f3: לפתוח אותו שוב כאן בכלי, או לעגן אותו ב-Windows.' if disk.get('image')
                       else 'אחרי הכתיבה צריך לנתק את הכונן ולחבר שוב כדי ש-Windows יקרא את הטבלה מחדש.')
         msg = ('זו פעולת הכתיבה היחידה בכלי, והיא כותבת ל%s.\n\n'
@@ -573,7 +596,7 @@ def open_partial_window(app, v4):
 
         def work():
             if disk.get('image'):
-                fh = open(disk['image'], 'r+b', buffering=0)
+                fh = open(workcopy, 'r+b', buffering=0)
             else:
                 path = v4.device_path(disk['Number'])
                 fh = with_timeout(lambda: v4.open_raw_disk(path, ss, True), 20, 'פתיחה לכתיבה')
@@ -594,8 +617,12 @@ def open_partial_window(app, v4):
         def done(ok):
             if ok:
                 log('רשומת מחיצה נכתבה: רשומה %d, התחלה LBA %d, גודל %d סקטורים. גיבוי: %s' % (slot + 1, cand['lba'], cand['sectors'], bak))
-                verdict('ok', 'רשומת המחיצה שוחזרה',
-                        'נכתבה רשומה %d בטבלת MBR. עכשיו: נתק את הכונן, חבר שוב, ובדוק ש-Windows מציג את הכונן עם הקבצים.\nגיבוי סקטור 0 נשמר ב: %s' % (slot + 1, bak))
+                if disk.get('image'):
+                    verdict('ok', 'רשומת המחיצה שוחזרה בעותק העבודה',
+                            'נכתבה רשומה %d בטבלת MBR של עותק העבודה בלבד. האימג\u05f3 המקורי לא שונה. אפשר לפתוח את העותק בכלי ("פתח קובץ אימג\u05f3") או לעגן אותו ב-Windows ולראות אם הכונן נפתח.\nגיבוי סקטור 0 נשמר ב: %s' % (slot + 1, bak))
+                else:
+                    verdict('ok', 'רשומת המחיצה שוחזרה',
+                            'נכתבה רשומה %d בטבלת MBR. עכשיו: נתק את הכונן, חבר שוב, ובדוק ש-Windows מציג את הכונן עם הקבצים.\nגיבוי סקטור 0 נשמר ב: %s' % (slot + 1, bak))
             else:
                 verdict('stop', 'הכתיבה לא אומתה', 'מה שנקרא אחרי הכתיבה לא זהה. ייתכן שהכתיבה נחסמה. הגיבוי ב: ' + bak)
         run(work, done)
