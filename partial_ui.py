@@ -52,7 +52,9 @@ def open_partial_window(app, v4):
     tk.Label(row2, text=he('מחיצה:'), font=app.f_bold, bg=v4.BG, fg=v4.TEXT).pack(side='right', padx=6)
     b_copy = app.button(row2, 'העתק קבצים מהמחיצה (עם שמות ותיקיות)', lambda: start_copy())
     b_restore = app.button(row2, 'שחזר רשומת מחיצה (כותב!)', lambda: start_restore())
+    b_deep = app.button(row2, 'סריקה מלאה למחיצה אבודה (איטי)', lambda: start_deepscan())
     b_copy.pack(side='right', padx=(10, 0))
+    b_deep.pack(side='right', padx=(10, 0))
     b_restore.pack(side='left')
 
     banner = tk.Frame(win, highlightthickness=1)
@@ -109,7 +111,8 @@ def open_partial_window(app, v4):
         app.enable(b_rescue, not busy)
         app.enable(b_stop, busy)
         app.enable(b_copy, not busy and bool(state['cands']))
-        app.enable(b_restore, not busy and any(c['src'] == 'lost' for c in state['cands']))
+        app.enable(b_restore, not busy and any(c['src'] == 'lost' and not c.get('from_backup') for c in state['cands']))
+        app.enable(b_deep, not busy and bool(state.get('result') and state['result'].get('deep_scan_offered')))
 
     def stop():
         state['stop'] = True
@@ -239,33 +242,72 @@ def open_partial_window(app, v4):
 
         def work():
             fh, length, rd, ss = open_reader(disk)
+            diag = {}
             try:
                 log('התקן %s, גודל שנקרא %d בתים (%.2f GB), גודל סקטור %d' % (v4.device_path(disk['Number']), length, length / 1e9, ss))
-                return pe.analyze(rd, ss, length, log, lambda: state['stop'],
-                                  lambda x: q.put(('prog', (x, ''))))
+                f = pe.analyze(rd, ss, length, log, lambda: state['stop'],
+                               lambda x: q.put(('prog', (x, ''))))
             finally:
                 fh.close()
+            # Windows-side diagnosis (read-only): signatures, letters, Explorer policy
+            try:
+                mysig = f.get('disk_signature')
+                if mysig:
+                    sigs = winprobe.list_signatures()
+                    others = [n for n, sg in sigs.items() if sg == mysig and n != disk['Number']]
+                    if others:
+                        diag['collision'] = others
+                        log('חתימת הדיסק (%s) זהה לדיסק מספר %s. Windows משאיר דיסק עם חתימה כפולה במצב Offline, ואז הוא לא מופיע בסייר.' % (mysig, others))
+            except Exception as e:
+                log('בדיקת חתימות: %s' % e)
+            letters = [x for x in (disk.get('Letters') or '').split(',') if x]
+            diag['letters'] = letters
+            for lt in letters:
+                try:
+                    b = winprobe.letter_boot(lt)
+                    ident = pe.identify_boot(b, ss) if b else None
+                    if ident:
+                        log('האות %s מוצמדת ומציגה %s בגודל %.1f GB' % (lt, ident[0], (ident[1] or 0) * ss / 1e9))
+                    else:
+                        diag.setdefault('dead_letters', []).append(lt)
+                        log('האות %s רשומה אצל Windows אבל לא ניתן לקרוא ממנה. הכרך לא מוצמד בפועל.' % lt)
+                except Exception as e:
+                    log('בדיקת האות %s: %s' % (lt, e))
+            try:
+                hiddenl = winprobe.nodrives_policy()
+                hit = [lt for lt in letters if lt in hiddenl]
+                if hit:
+                    diag['nodrives'] = hit
+                    log('מדיניות Explorer ב-registry (NoDrives/NoViewOnDrive) מסתירה את האותיות: %s' % ', '.join(hit))
+            except Exception:
+                pass
+            if not letters and any(pt.get('boot') and not pt.get('zero') for pt in f['parts']):
+                diag['noletter'] = True
+                log('לאף מחיצה בדיסק אין אות כונן, למרות שיש מערכת קבצים תקינה. אפשר לשייך אות בניהול דיסקים של Windows בלי לכתוב לדיסק.')
+            return f, diag
 
-        def done(f):
+        def done(f_diag):
+            f, diag = f_diag
             prog['value'] = 1
-            verdict(*f['verdict'])
+            larger = [pt for pt in f.get('parts', []) if pt.get('fs_larger')]
+            hid = [pt for pt in f.get('parts', []) if pt.get('type') in pe.HIDDEN_TYPES and pt.get('boot')]
+            specific = f.get('lost') or larger or hid
+            if not specific:
+                if diag.get('collision'):
+                    verdict('warn', 'חתימת דיסק כפולה: Windows משאיר את הדיסק Offline',
+                            'לדיסק הזה ולדיסק %s יש אותה חתימה, ולכן Windows מוריד את אחד מהם והוא לא מופיע בסייר. התיקון: ניהול דיסקים (diskmgmt.msc), קליק ימני על הדיסק, Online. Windows יכתוב חתימה חדשה בעצמו.' % diag['collision'])
+                elif diag.get('nodrives'):
+                    verdict('warn', 'הסייר מסתיר את אות הכונן',
+                            'מדיניות NoDrives ב-registry מסתירה את האותיות %s מהסייר, אבל הכונן עצמו מוצמד ועובד. אפשר לגשת אליו ישירות בכתובת האות בשורת הכתובת, או להסיר את המדיניות.' % ', '.join(diag['nodrives']))
+                elif diag.get('noletter'):
+                    verdict('warn', 'אין אות כונן',
+                            'המחיצה תקינה אבל Windows לא שייך לה אות. התיקון: ניהול דיסקים (diskmgmt.msc), קליק ימני על המחיצה, "שינוי אות כונן ונתיב". זה לא כותב למחיצה עצמה.')
+                else:
+                    verdict(*f['verdict'])
+            else:
+                verdict(*f['verdict'])
             state['result'] = f
-            state['cands'] = []
-            for prt in f.get('parts', []):
-                b = prt.get('boot')
-                if b and b[0] == 'NTFS' and not prt.get('zero'):
-                    state['cands'].append({'src': 'table', 'lba': prt['start'], 'sectors': prt['sectors'],
-                                           'label': 'בטבלה: NTFS, גודל %.1f GB (מתחיל %.2f GB)' % (prt['sectors'] * f['ss'] / 1e9, prt['start'] * f['ss'] / 1e9)})
-            for hst in f.get('lost', []):
-                if hst['fs'] == 'NTFS':
-                    state['cands'].append({'src': 'lost', 'lba': hst['lba'], 'sectors': hst['sectors'],
-                                           'label': 'אבודה: NTFS, גודל %.1f GB (מתחיל %.2f GB) [%s]' % ((hst['sectors'] or 0) * f['ss'] / 1e9, hst['lba'] * f['ss'] / 1e9, hst['how'])})
-            pcombo['values'] = [he(c['label']) for c in state['cands']]
-            lost_idx = [i for i, c in enumerate(state['cands']) if c['src'] == 'lost']
-            if state['cands']:
-                pcombo.current(lost_idx[0] if lost_idx else 0)
-            if state['cands']:
-                log('אפשר להעתיק קבצים ממחיצת NTFS שנמצאה: בוחרים אותה ברשימת "מחיצה" ולוחצים "העתק קבצים".')
+            fill_candidates(f)
             sync()
         run(work, done)
 
@@ -322,6 +364,63 @@ def open_partial_window(app, v4):
                     pass
         run(work, done)
 
+    def fill_candidates(f):
+        state['cands'] = []
+        for prt in f.get('parts', []):
+            b = prt.get('boot')
+            if b and b[0] == 'NTFS' and not prt.get('zero'):
+                state['cands'].append({'src': 'table', 'lba': prt['start'], 'sectors': prt['sectors'],
+                                       'label': 'בטבלה: NTFS, גודל %.1f GB (מתחיל %.2f GB)' % (prt['sectors'] * f['ss'] / 1e9, prt['start'] * f['ss'] / 1e9)})
+        for hst in f.get('lost', []):
+            if hst['fs'] == 'NTFS':
+                c = {'src': 'lost', 'lba': hst['lba'], 'sectors': hst['sectors'],
+                     'from_backup': bool(hst.get('from_backup')), 'boot': hst.get('boot'),
+                     'label': 'אבודה: NTFS, גודל %.1f GB (מתחיל %.2f GB) [%s]' % ((hst['sectors'] or 0) * f['ss'] / 1e9, hst['lba'] * f['ss'] / 1e9, hst['how'])}
+                if hst.get('from_backup'):
+                    c['label'] = 'המחיצה המקורית לפי הגיבוי בסוף הדיסק: NTFS, גודל %.1f GB' % ((hst['sectors'] or 0) * f['ss'] / 1e9)
+                state['cands'].append(c)
+        pcombo['values'] = [he(c['label']) for c in state['cands']]
+        lost_idx = [i for i, c in enumerate(state['cands']) if c['src'] == 'lost']
+        if state['cands']:
+            pcombo.current(lost_idx[0] if lost_idx else 0)
+            log('אפשר להעתיק קבצים ממחיצת NTFS שנמצאה: בוחרים אותה ברשימת "מחיצה" ולוחצים "העתק קבצים".')
+
+    def start_deepscan():
+        try:
+            disk = pick_disk()
+        except ValueError as e:
+            verdict('warn', str(e), '')
+            return
+        f = state.get('result')
+        if not f:
+            verdict('warn', 'קודם מריצים "בדוק את הכונן"', '')
+            return
+        verdict('info', 'סורק את כל הכונן לחיפוש מחיצה אבודה...', 'סריקה לפי גבולות 1MB לכל אורך הכונן. איטי, אפשר לעצור בכל רגע. קריאה בלבד.')
+
+        def work():
+            fh, length, rd, ss = open_reader(disk)
+            try:
+                return pe.scan_lost(rd, ss, length, f['parts'], lambda: state['stop'], log,
+                                    lambda x: q.put(('prog', (x, ''))), full=True), ss
+            finally:
+                fh.close()
+
+        def done(res):
+            lost, ss = res
+            prog['value'] = 1
+            f['lost'] = lost
+            f['deep_scan_offered'] = False
+            fill_candidates(f)
+            sync()
+            if lost:
+                h = max(lost, key=lambda x: x['sectors'] or 0)
+                verdict('warn', 'נמצאה מחיצה אבודה: %s בגודל %.1f GB' % (h['fs'], (h['sectors'] or 0) * ss / 1e9),
+                        'היא מופיעה עכשיו ברשימת "מחיצה". בוחרים אותה ולוחצים "העתק קבצים מהמחיצה" כדי להעתיק בקריאה בלבד עם שמות ותיקיות.')
+            else:
+                verdict('warn', 'הסריקה המלאה לא מצאה מחיצה אבודה',
+                        'לא נמצאה מערכת קבצים מחוץ לטבלה בשום גבול 1MB, ליד המחיצות הקיימות, או בעותק הגיבוי בסוף הדיסק. ייתכן שהמחיצה נמחקה לחלוטין או נדרסה. הנתיב שנותר הוא סריקת קבצים מלאה ("הצל תמונות וסרטונים"), וזה לא כותב כלום.')
+        run(work, done)
+
     def pick_cand():
         i = pcombo.current()
         if i < 0 or i >= len(state['cands']):
@@ -356,8 +455,8 @@ def open_partial_window(app, v4):
         def work():
             fh, length, rd, ss = open_reader(disk)
             try:
-                log('פותח מחיצת NTFS ב-LBA %d (קריאה בלבד)' % cand['lba'])
-                vol = pn.Volume(rd, ss, cand['lba'])
+                log('פותח מחיצת NTFS ב-LBA %d%s (קריאה בלבד)' % (cand['lba'], ' לפי הפרמטרים של עותק הגיבוי' if cand.get('boot') else ''))
+                vol = pn.Volume(rd, ss, cand['lba'], boot=cand.get('boot'))
                 st = pn.extract(vol, dest, log, lambda: state['stop'], prog_cb, free_check)
                 st['bad'] = len(rd.bad)
                 return st
@@ -370,6 +469,8 @@ def open_partial_window(app, v4):
                 extra += '\nנמצאו %d סקטורים שלא נקראו, חלק מהקבצים עלולים להיות פגומים.' % st['bad']
             if st.get('skipped'):
                 extra += '\n%d קבצים דולגו כי הם דחוסים או מוצפנים.' % st['skipped']
+            if st.get('existing'):
+                extra += '\n%d קבצים כבר היו בתיקייה מהריצה הקודמת ודולגו.' % st['existing']
             if st.get('failed'):
                 extra += '\n%d קבצים נכשלו (הפרטים בחלון למטה).' % st['failed']
             if st.get('stopped'):
@@ -391,8 +492,8 @@ def open_partial_window(app, v4):
         except ValueError as e:
             verdict('warn', str(e), '')
             return
-        if cand['src'] != 'lost':
-            verdict('warn', 'המחיצה הזאת כבר מופיעה בטבלה', 'שחזור רשומה נועד למחיצה אבודה שלא מופיעה בטבלה.')
+        if cand['src'] != 'lost' or cand.get('from_backup'):
+            verdict('warn', 'שחזור רשומה לא מתאים כאן', 'המחיצה הזאת מופיעה בטבלה. קודם מעתיקים את הקבצים בקריאה בלבד.')
             return
         if not cand.get('sectors'):
             verdict('warn', 'גודל המחיצה לא ידוע', 'לא ניתן לשחזר רשומה בלי גודל מדויק.')
