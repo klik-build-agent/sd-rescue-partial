@@ -244,7 +244,7 @@ assert len(match4) == len(docs4), 'phase4 extract missing documents'
 for h, rel in docs4.items():
     assert got4.get(h) == rel, (h, rel, got4.get(h))
 st4b = pn.extract(vol4, 'C:\\out4', lambda s: None, lambda: False, lambda *a: None)
-assert st4b['copied'] == 0 and st4b.get('existing') == len(docs4), st4b
+assert st4b['copied'] == 0 and st4b.get('existing') == st4['copied'], st4b
 print('phase4 resume:', st4b)
 # restore the entry length on this test disk only, then Windows must mount the full filesystem
 fh4.close()
