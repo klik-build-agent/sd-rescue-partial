@@ -214,7 +214,7 @@ sh("Mount-DiskImage -ImagePath C:\\t3.vhd")
 time.sleep(4)
 num4 = int(sh("(Get-DiskImage -ImagePath C:\\t3.vhd | Get-Disk).Number"))
 disk4 = [d for d in v4.list_disks() if d['Number'] == num4][0]
-path4 = disk4['Path']; ss4 = disk4['SectorSize']; size4 = disk4['Size']
+path4 = v4.device_path(num4); ss4 = int(disk4['Sector']); size4 = disk4['Size']
 fh4 = v4.open_raw_disk(path4, ss4, False)
 rd4 = pe.Reader(fh4, size4, ss4)
 logs4 = []
