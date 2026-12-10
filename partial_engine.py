@@ -154,7 +154,8 @@ def parse_partitions(rd, ss, disk_sectors):
         if t == 0xEE:
             notes.append('protective_mbr_no_gpt')
             continue
-        parts.append({'start': start, 'sectors': cnt, 'kind': 'MBR 0x%02X' % t})
+        parts.append({'start': start, 'sectors': cnt, 'kind': 'MBR 0x%02X' % t,
+                      'type': t, 'slot': i, 'active': bool(e[0] & 0x80)})
     return 'MBR', parts, notes
 
 
@@ -219,6 +220,13 @@ def sample_surface(rd, ss, length, stop, progress=None, points=48, size=MB):
     return res
 
 
+MBR_TYPE_NAMES = {0x07: 'NTFS/exFAT', 0x0B: 'FAT32', 0x0C: 'FAT32', 0x0E: 'FAT16', 0x06: 'FAT16',
+                  0x17: 'NTFS מוסתרת', 0x1B: 'FAT32 מוסתרת', 0x1C: 'FAT32 מוסתרת', 0x1E: 'FAT16 מוסתרת',
+                  0x27: 'מחיצת שחזור של Windows', 0x12: 'מחיצת שחזור', 0xEE: 'GPT מגן', 0xEF: 'EFI',
+                  0x82: 'Linux swap', 0x83: 'Linux', 0x05: 'מורחבת', 0x0F: 'מורחבת'}
+HIDDEN_TYPES = {0x17, 0x1B, 0x1C, 0x1E, 0x27, 0x12}
+
+
 def analyze(rd, ss, length, log, stop, progress=None):
     """Full read-only analysis. Returns dict with findings and a verdict (level, title, detail)."""
     disk_sectors = length // ss
@@ -226,6 +234,10 @@ def analyze(rd, ss, length, log, stop, progress=None):
     style, parts, notes = parse_partitions(rd, ss, disk_sectors)
     f['style'], f['parts'], f['notes'] = style, parts, notes
     log('טבלת מחיצות: %s, %d מחיצות, הערות: %s' % (style, len(parts), notes))
+    if style == 'MBR':
+        s0 = rd.read(0, ss)
+        f['disk_signature'] = '%08X' % le(s0, 440, 4)
+        log('חתימת הדיסק (Disk Signature): %s' % f['disk_signature'])
     for p in parts:
         sec = rd.read(p['start'] * ss, ss)
         ident = identify_boot(sec, ss)
@@ -233,9 +245,19 @@ def analyze(rd, ss, length, log, stop, progress=None):
         end = p['start'] + p['sectors']
         p['beyond_disk'] = end > disk_sectors + 8
         p['zero'] = sec.count(0) == len(sec)
-        log('מחיצה @%d (%s): גודל %.2f GB, מערכת קבצים בסקטור הראשון: %s%s%s' % (
-            p['start'], p['kind'], p['sectors'] * ss / 1e9, ident[0] if ident else 'לא מזוהה',
+        extra_kind = ''
+        if 'type' in p:
+            tname = MBR_TYPE_NAMES.get(p['type'], 'לא מוכר')
+            extra_kind = ', סוג 0x%02X (%s)%s%s' % (p['type'], tname,
+                                                    ', פעילה' if p.get('active') else '',
+                                                    ', מוסתרת - Windows לא נותן לה אות כונן' if p['type'] in HIDDEN_TYPES else '')
+        log('מחיצה @%d (%s): גודל %.2f GB, מערכת קבצים בסקטור הראשון: %s%s%s%s' % (
+            p['start'], p['kind'], p['sectors'] * ss / 1e9, ident[0] if ident else 'לא מזוהה', extra_kind,
             ', ריק (אפסים)' if p['zero'] else '', ', חורגת מגודל ההתקן' if p['beyond_disk'] else ''))
+        if ident and ident[1] and ident[1] > p['sectors'] + 16 and ident[1] * ss <= length + ss * 16:
+            p['fs_larger'] = ident[1]
+            log('  שים לב: מערכת הקבצים מצהירה על %.2f GB אבל רשומת המחיצה מוגבלת ל-%.2f GB. המחיצה קטנה מהמערכת.' % (
+                ident[1] * ss / 1e9, p['sectors'] * ss / 1e9))
         if ident and ident[1] and ident[1] * ss > length + ss * 16:
             p['fs_bigger_than_disk'] = True
             log('  המערכת קבצים מצהירה על %.2f GB, יותר ממה שההתקן מדווח' % (ident[1] * ss / 1e9))
@@ -250,10 +272,17 @@ def analyze(rd, ss, length, log, stop, progress=None):
     table_starts = {p['start'] for p in parts}
     f['hidden'] = [h for h in f['hunt'] if h['lba'] not in table_starts and h['lba'] != 0]
     f['lost'] = []
-    if f['gap'] > max(1 << 30, length // 50) or f['hidden']:
-        log('יש מקום לא מוקצה גדול או מערכת קבצים מחוץ לטבלה. סורק את כל הדיסק לחיפוש מחיצה אבודה (זה לוקח זמן, אפשר לעצור)...')
+    explained = sum((p.get('fs_larger') or p['sectors']) - p['sectors'] for p in parts) * ss
+    f['deep_scan_offered'] = False
+    if f['gap'] > max(1 << 30, length // 50) and f['gap'] - explained < max(1 << 30, length // 50):
+        log('המקום הלא מוקצה מוסבר במלואו על ידי מחיצה שקטנה ממערכת הקבצים שלה. מדלג על סריקת מחיצה אבודה.')
+    elif f['gap'] > max(1 << 30, length // 50) or f['hidden']:
+        log('יש מקום לא מוקצה גדול או מערכת קבצים מחוץ לטבלה. סריקה מהירה ליד המחיצות הקיימות ובסוף הדיסק...')
         f['lost'] = scan_lost(rd, ss, length, parts, stop, log,
-                              (lambda x: progress(0.3 + 0.5 * x)) if progress else None)
+                              (lambda x: progress(0.3 + 0.5 * x)) if progress else None, full=False)
+        f['deep_scan_offered'] = True
+        if not f['lost']:
+            log('הסריקה המהירה לא מצאה מחיצה אבודה. יש כפתור נפרד לסריקה מלאה של כל הכונן (איטית, קריאה בלבד).')
     for h in f['hunt']:
         log('נמצא סקטור אתחול %s ב-LBA %d (%.2f GB)%s' % (
             h['fs'], h['lba'], (h['sectors'] or 0) * ss / 1e9,
@@ -275,13 +304,27 @@ def verdict(f, ss, length):
         return ('stop', 'ההתקן עצמו לא נקרא כמו שצריך',
                 'חלק גדול מנקודות הבדיקה נכשלו בקריאה. זה נראה כמו כרטיס או כונן פגום פיזית, ותיקון תוכנה לא יעזור. אל תכתוב עליו. אפשר לנסות להציל קבצים (חיפוש קבצים) ולהפסיק אם יש הרבה שגיאות.')
     big_gap = f.get('gap', 0) > max(1 << 30, length // 50)
+    larger = [p for p in parts if p.get('fs_larger')]
+    if larger:
+        p0 = max(larger, key=lambda p: p['fs_larger'])
+        return ('warn', 'המחיצה קטנה ממערכת הקבצים: ה-%s מצהירה על %.1f GB אבל הרשומה מגבילה ל-%.1f GB' % (
+                    p0['boot'][0], p0['fs_larger'] * ss / 1e9, p0['sectors'] * ss / 1e9),
+                'זו כנראה הסיבה שהכונן מופיע חלקית: רשומת המחיצה קוצצה, אבל מערכת הקבצים עצמה שלמה וגדולה יותר. אפשר להעתיק ממנה קבצים בקריאה בלבד כבר עכשיו עם הכפתור העתקת הקבצים. תיקון הרשומה עצמה אפשרי, אבל נשאיר אותו לשלב מאוחר יותר ובאישור נפרד.')
+    hidden = [p for p in parts if p.get('type') in HIDDEN_TYPES and p.get('boot')]
+    if hidden:
+        p0 = hidden[0]
+        return ('warn', 'המחיצה מסוג מוסתר (0x%02X) ולכן Windows לא מציג אותה' % p0['type'],
+                'מערכת הקבצים תקינה, אבל סוג המחיצה מסומן כמוסתר או כמחיצת שחזור, ו-Windows לא נותן אות כונן לסוג כזה. הקבצים עצמם נגישים: אפשר להעתיק אותם בקריאה בלבד עם כפתור העתקת הקבצים. שינוי הסוג אפשרי אחר כך, באישור נפרד.')
+    if parts and not any(p.get('boot') or p.get('zero') for p in parts):
+        return ('warn', 'אין מערכת קבצים מזוהה באף מחיצה',
+                'המחיצות בטבלה לא מתחילות בסקטור אתחול מוכר. ייתכן שההתחלה נפגעה. אפשר להציל תמונות וסרטונים בסריקה מלאה, וזה לא כותב כלום.')
     if f.get('lost'):
         h = max(f['lost'], key=lambda x: x['sectors'] or 0)
         return ('warn', 'נמצאה מחיצה אבודה: %s בגודל %.1f GB' % (h['fs'], (h['sectors'] or 0) * ss / 1e9),
                 'הטבלה מכסה רק %.1f GB מתוך %.1f GB, והשאר לא מוקצה. זו כנראה הסיבה שהכונן מופיע חלקית. הנתונים נראים קיימים. אפשר להעתיק קבצים ממנה בקריאה בלבד (עם שמות ותיקיות), ורק אחר כך, בנפרד ובאישור שלך, לשחזר את רשומת המחיצה.' % (f['covered'] / 1e9, length / 1e9))
     if big_gap:
         return ('warn', 'רק %.1f GB מתוך %.1f GB מוקצים בטבלת המחיצות' % (f['covered'] / 1e9, length / 1e9),
-                'רוב הכונן לא מוקצה, ולכן Windows לא מציג אותו כמו שצריך. לא נמצאה מערכת קבצים אבודה בסריקה לפי גבולות 1MB. ייתכן שהתחילה במקום אחר או נפגעה. אפשר להציל תמונות וסרטונים בסריקה מלאה, וזה לא כותב כלום.')
+                'רוב הכונן לא מוקצה, ולכן Windows לא מציג אותו כמו שצריך. הסריקה המהירה לא מצאה מחיצה אבודה. אפשר להריץ סריקה מלאה של כל הכונן בכפתור הייעודי (איטי, קריאה בלבד), או להציל תמונות וסרטונים בסריקת קבצים מלאה.')
     good = [p for p in parts if p.get('boot') and not p.get('beyond_disk') and not p.get('fs_bigger_than_disk')]
     if good:
         return ('info', 'טבלת המחיצות ומערכת הקבצים נראות תקינות',
@@ -519,11 +562,11 @@ def part_end_lba(p):
     return p['start'] + p['sectors']
 
 
-def scan_lost(rd, ss, length, parts, stop, log, progress=None):
+def scan_lost(rd, ss, length, parts, stop, log, progress=None, full=True):
     """Find filesystems that are not in the partition table.
     1) right after each known partition (every sector, up to 256MB)
     2) NTFS backup boot sector near the end of the device (gives the exact start)
-    3) every 1MB boundary over the whole device (one sector read each)
+    3) every 1MB boundary over the whole device (one sector read each; only when full=True)
     4) classic 63-sector offsets in the first 2GB."""
     found = {}
     known = [(p['start'], part_end_lba(p)) for p in parts]
@@ -578,11 +621,28 @@ def scan_lost(rd, ss, length, parts, stop, log, progress=None):
                 start = lba_b - (ident[1] - 1)
                 if start >= 0:
                     prim = identify_boot(rd.read(start * ss, ss), ss)
+                    if inside(lba_b) and inside(start):
+                        continue
+                    match = next((pp for pp in parts if abs(pp['start'] - start) < 2048), None)
+                    if match is not None and ident[1] > match['sectors'] + 16:
+                        boot_bytes = rd.read(lba_b * ss, ss)
+                        if not prim or (prim[1] or 0) < ident[1] - 16:
+                            found[lba_b] = {'lba': start, 'fs': 'NTFS', 'sectors': ident[1],
+                                            'how': 'עותק גיבוי בסוף הדיסק, גדול מהמחיצה הקיימת',
+                                            'boot': boot_bytes, 'from_backup': True}
+                            log('נמצא בסוף הדיסק עותק גיבוי של סקטור אתחול NTFS שמצהיר על %.1f GB מהתחלה %.2f GB. המחיצה המקורית כיסתה כמעט את כל הדיסק, וההתחלה שלה היא כנראה אותה התחלה של המחיצה הקטנה. אפשר לנסות לקרוא את טבלת הקבצים המקורית לפי הפרמטרים של הגיבוי.' % (
+                                ident[1] * ss / 1e9, start * ss / 1e9))
+                            i = data.find(b'NTFS    ', i + 1)
+                            continue
                     add(start, 'NTFS', ident[1], 'עותק גיבוי בסוף הדיסק' + (' + התחלה תקינה' if prim else ' (ההתחלה פגומה)'))
         i = data.find(b'NTFS    ', i + 1)
     if progress:
         progress(0.08)
     # 3) every 1MB boundary
+    if not full:
+        if progress:
+            progress(1.0)
+        return sorted(found.values(), key=lambda x: x['lba'])
     step = max((MB // ss), 1)
     n_steps = total_sectors // step
     t0 = time.time()
@@ -611,6 +671,32 @@ def scan_lost(rd, ss, length, parts, stop, log, progress=None):
     if progress:
         progress(1.0)
     return sorted(found.values(), key=lambda x: x['lba'])
+
+
+def mbr_extend_entry(sec0, slot, new_sectors):
+    """Return new sector 0 with the length of entry slot changed to new_sectors. Only the length field changes."""
+    if sec0[510:512] != b'\x55\xaa':
+        raise ValueError('סקטור 0 הוא לא MBR תקין')
+    e = sec0[446 + 16 * slot: 462 + 16 * slot]
+    if e[4] == 0 or le(e, 8, 4) == 0 or le(e, 12, 4) == 0:
+        raise ValueError('אין רשומה במקום הזה בטבלה')
+    if new_sectors >= 2 ** 32:
+        raise ValueError('המחיצה גדולה מדי לטבלת MBR')
+    new = bytearray(sec0)
+    struct.pack_into('<I', new, 446 + 16 * slot + 12, new_sectors)
+    return bytes(new)
+
+
+def mbr_set_type(sec0, slot, new_type):
+    """Return new sector 0 with the type byte of entry slot changed (for example 0x17 hidden -> 0x07 visible)."""
+    if sec0[510:512] != b'\x55\xaa':
+        raise ValueError('סקטור 0 הוא לא MBR תקין')
+    e = sec0[446 + 16 * slot: 462 + 16 * slot]
+    if e[4] == 0 or le(e, 8, 4) == 0 or le(e, 12, 4) == 0:
+        raise ValueError('אין רשומה במקום הזה בטבלה')
+    new = bytearray(sec0)
+    new[446 + 16 * slot + 4] = new_type
+    return bytes(new)
 
 
 def mbr_backup_and_entry(sec0, ss, lba, sectors):
