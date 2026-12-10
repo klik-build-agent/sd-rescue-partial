@@ -177,7 +177,7 @@ print('letter_boot:', None if lb is None else (lb[3:11], len(lb)))
 assert lb and lb[3:11] == b'NTFS    ', 'letter_boot did not return the NTFS boot sector'
 nd = winprobe.nodrives_policy()
 print('nodrives_policy:', nd)
-assert nd is None or isinstance(nd, int), 'nodrives_policy unexpected type'
+assert isinstance(nd, set), 'nodrives_policy unexpected type'
 sh("Dismount-DiskImage -ImagePath C:\\t2.vhd")
 print('PHASE3 OK')
 
