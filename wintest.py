@@ -270,6 +270,41 @@ assert ok4, 'restored filesystem not fully visible in Windows'
 sh("Dismount-DiskImage -ImagePath C:\\t3.vhd")
 print('PHASE4 OK')
 
+# PHASE 5: the actual file-input path - open a raw image FILE (never mounted), detect sector
+# size, analyze, and recover the documents from it. This is the clone-first workflow.
+shutil.copyfile('C:\\t3.vhd', 'C:\\t4.img')
+sz5 = os.path.getsize('C:\\t4.img')
+fh5 = open('C:\\t4.img', 'rb', buffering=0)
+ss5 = pe.detect_image_ss(fh5, sz5)
+print('detected sector size on image file:', ss5)
+assert ss5 == 512, ss5
+fh5.seek(0)
+rd5 = pe.Reader(fh5, sz5, ss5)
+logs5 = []
+f5 = pe.analyze(rd5, ss5, sz5, logs5.append, lambda: False)
+print('phase5 verdict:', f5['verdict'][1])
+parts5 = [p for p in f5['parts'] if p.get('boot') and p['boot'][0] == 'NTFS']
+assert parts5, 'no NTFS partition found in image file'
+vol5 = pn.Volume(rd5, ss5, parts5[0]['start'])
+shutil.rmtree('C:\\out5', ignore_errors=True)
+st5 = pn.extract(vol5, 'C:\\out5', lambda s: None, lambda: False, lambda *a: None)
+print('phase5 extract:', st5)
+got5 = {}
+for root_, _, files_ in os.walk('C:\\out5'):
+    for n in files_:
+        if n == '_sd-rescue-resume.jsonl':
+            continue
+        full = os.path.join(root_, n)
+        rel = os.path.relpath(full, 'C:\\out5').replace(os.sep, '/')
+        got5[hashlib.sha1(open(full, 'rb').read()).hexdigest()] = rel
+match5 = [h for h in docs4 if h in got5]
+print('phase5 documents recovered from image file:', len(match5), 'of', len(docs4))
+assert len(match5) == len(docs4), 'image-file extract missing documents'
+for h, rel in docs4.items():
+    assert got5.get(h) == rel, (h, rel, got5.get(h))
+fh5.close()
+print('PHASE5 OK')
+
 # GUI construct test
 import tkinter as tk
 root = tk.Tk(); app = sp.App(root); root.update(); print('App built, disks:', len(app.disks)); root.destroy()
