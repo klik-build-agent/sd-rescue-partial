@@ -1,7 +1,8 @@
 import os, queue, threading, datetime, shutil, traceback
 import tkinter as tk
-from tkinter import filedialog, ttk
+from tkinter import filedialog, ttk, messagebox
 import partial_engine as pe
+import partial_ntfs as pn
 import winprobe
 
 
@@ -10,13 +11,13 @@ def open_partial_window(app, v4):
     he = v4.he
     d = app.disk or {}
     win = tk.Toplevel(app.root)
-    win.title(he('כונן שמופיע חלקית — בדיקה והצלה (קריאה בלבד)'))
+    win.title(he('כונן שמופיע חלקית — בדיקה, העתקת קבצים ושחזור'))
     win.configure(bg=v4.BG)
     w = min(app.px(860), app.root.winfo_screenwidth() - app.px(40))
     h = min(app.px(640), app.root.winfo_screenheight() - app.px(90))
     win.geometry('%dx%d+%d+%d' % (w, h, app.px(60), app.px(40)))
     q = queue.Queue()
-    state = {'busy': False, 'stop': False, 'dest': None, 'disks': [], 'disk': None}
+    state = {'busy': False, 'stop': False, 'dest': None, 'disks': [], 'disk': None, 'result': None, 'cands': []}
 
     head = tk.Frame(win, bg=v4.NAVY)
     head.pack(fill='x')
@@ -32,7 +33,7 @@ def open_partial_window(app, v4):
     tk.Label(pick, text=he('או מספר דיסק ידני:'), font=app.f_small, bg=v4.BG, fg=v4.MUTED).pack(side='left', padx=6)
 
     info = tk.Label(win, bg=v4.BG, fg=v4.TEXT, font=app.f_body, justify='right', anchor='e',
-                    text=he('שלב 1: בדיקה. קוראת את תחילת הכונן, טבלת המחיצות ומערכת הקבצים, מחפשת מערכת קבצים שאבדה, ובודקת שהכונן נקרא לכל אורכו.\nשלב 2: הצלת קבצים. סורקת את כל הכונן ושומרת תמונות וסרטונים לתיקייה במחשב.\nשום דבר לא נכתב לכונן. הכתיבה היחידה היא לתיקייה שתבחר במחשב.'))
+                    text=he('שלב 1: בדיקה. קוראת את טבלת המחיצות, בודקת כמה מהכונן מוקצה, ומחפשת מחיצה שאבדה לכל אורך הכונן.\nשלב 2: העתקת קבצים מהמחיצה שנמצאה, עם שמות ותיקיות, לתיקייה במחשב.\nשלב 3: הצלת תמונות וסרטונים בסריקה מלאה (גם כשאין מבנה קבצים).\nשלבים 1-3 קריאה בלבד. שלב 4, שחזור רשומת המחיצה, הוא הכתיבה היחידה לכונן והוא מתבצע רק בלחיצה נפרדת ואחרי אישור מפורש.'))
     info.pack(fill='x', padx=20, pady=(12, 4))
 
     bar = tk.Frame(win, bg=v4.BG)
@@ -43,6 +44,16 @@ def open_partial_window(app, v4):
     b_check.pack(side='right')
     b_rescue.pack(side='right', padx=(10, 0))
     b_stop.pack(side='left')
+
+    row2 = tk.Frame(win, bg=v4.BG)
+    row2.pack(fill='x', padx=20, pady=(0, 4))
+    pcombo = ttk.Combobox(row2, state='readonly', width=52, font=app.f_body)
+    pcombo.pack(side='right')
+    tk.Label(row2, text=he('מחיצה:'), font=app.f_bold, bg=v4.BG, fg=v4.TEXT).pack(side='right', padx=6)
+    b_copy = app.button(row2, 'העתק קבצים מהמחיצה (עם שמות ותיקיות)', lambda: start_copy())
+    b_restore = app.button(row2, 'שחזר רשומת מחיצה (כותב!)', lambda: start_restore())
+    b_copy.pack(side='right', padx=(10, 0))
+    b_restore.pack(side='left')
 
     banner = tk.Frame(win, highlightthickness=1)
     banner.pack(fill='x', padx=20, pady=10)
@@ -97,6 +108,8 @@ def open_partial_window(app, v4):
         app.enable(b_check, not busy)
         app.enable(b_rescue, not busy)
         app.enable(b_stop, busy)
+        app.enable(b_copy, not busy and bool(state['cands']))
+        app.enable(b_restore, not busy and any(c['src'] == 'lost' for c in state['cands']))
 
     def stop():
         state['stop'] = True
@@ -236,6 +249,24 @@ def open_partial_window(app, v4):
         def done(f):
             prog['value'] = 1
             verdict(*f['verdict'])
+            state['result'] = f
+            state['cands'] = []
+            for prt in f.get('parts', []):
+                b = prt.get('boot')
+                if b and b[0] == 'NTFS' and not prt.get('zero'):
+                    state['cands'].append({'src': 'table', 'lba': prt['start'], 'sectors': prt['sectors'],
+                                           'label': 'בטבלה: NTFS, גודל %.1f GB (מתחיל %.2f GB)' % (prt['sectors'] * f['ss'] / 1e9, prt['start'] * f['ss'] / 1e9)})
+            for hst in f.get('lost', []):
+                if hst['fs'] == 'NTFS':
+                    state['cands'].append({'src': 'lost', 'lba': hst['lba'], 'sectors': hst['sectors'],
+                                           'label': 'אבודה: NTFS, גודל %.1f GB (מתחיל %.2f GB) [%s]' % ((hst['sectors'] or 0) * f['ss'] / 1e9, hst['lba'] * f['ss'] / 1e9, hst['how'])})
+            pcombo['values'] = [he(c['label']) for c in state['cands']]
+            lost_idx = [i for i, c in enumerate(state['cands']) if c['src'] == 'lost']
+            if state['cands']:
+                pcombo.current(lost_idx[0] if lost_idx else 0)
+            if state['cands']:
+                log('אפשר להעתיק קבצים ממחיצת NTFS שנמצאה: בוחרים אותה ברשימת "מחיצה" ולוחצים "העתק קבצים".')
+            sync()
         run(work, done)
 
     def start_rescue():
@@ -289,6 +320,143 @@ def open_partial_window(app, v4):
                     os.startfile(dest)
                 except Exception:
                     pass
+        run(work, done)
+
+    def pick_cand():
+        i = pcombo.current()
+        if i < 0 or i >= len(state['cands']):
+            raise ValueError('קודם מריצים "בדוק את הכונן", ואז בוחרים מחיצה מהרשימה')
+        return state['cands'][i]
+
+    def start_copy():
+        try:
+            disk = pick_disk()
+            cand = pick_cand()
+        except ValueError as e:
+            verdict('warn', str(e), '')
+            return
+        dest = filedialog.askdirectory(parent=win, title=he('בחר תיקייה במחשב לשמירת הקבצים'))
+        if not dest:
+            return
+        letters = [x.upper() for x in (disk.get('Letters') or '').split(',') if x]
+        if os.path.splitdrive(os.path.abspath(dest))[0].rstrip(':').upper() in letters:
+            verdict('stop', 'לא שומרים על אותו כונן', 'בחר תיקייה בדיסק אחר במחשב, לא על הכונן שמצילים ממנו.')
+            return
+        dest = os.path.join(dest, 'קבצים מהמחיצה %s' % datetime.datetime.now().strftime('%Y-%m-%d %H-%M'))
+        parent = os.path.dirname(dest)
+        verdict('info', 'מעתיק קבצים מהמחיצה...', 'קריאה בלבד מהכונן. נשמר ב: ' + dest)
+
+        def free_check(n):
+            return shutil.disk_usage(parent).free > n + 300 * 1024 * 1024
+
+        def prog_cb(frac, st, el):
+            q.put(('prog', (frac, 'הועתקו %d/%d קבצים  |  %.1f GB מתוך %.1f' % (
+                st['copied'], st['files'], st['bytes'] / 1e9, st['total'] / 1e9))))
+
+        def work():
+            fh, length, rd, ss = open_reader(disk)
+            try:
+                log('פותח מחיצת NTFS ב-LBA %d (קריאה בלבד)' % cand['lba'])
+                vol = pn.Volume(rd, ss, cand['lba'])
+                st = pn.extract(vol, dest, log, lambda: state['stop'], prog_cb, free_check)
+                st['bad'] = len(rd.bad)
+                return st
+            finally:
+                fh.close()
+
+        def done(st):
+            extra = ''
+            if st.get('bad'):
+                extra += '\nנמצאו %d סקטורים שלא נקראו, חלק מהקבצים עלולים להיות פגומים.' % st['bad']
+            if st.get('skipped'):
+                extra += '\n%d קבצים דולגו כי הם דחוסים או מוצפנים.' % st['skipped']
+            if st.get('failed'):
+                extra += '\n%d קבצים נכשלו (הפרטים בחלון למטה).' % st['failed']
+            if st.get('stopped'):
+                extra += '\nנעצר באמצע, הועתקו רק הקבצים שהספקנו.'
+            lvl = 'ok' if st['copied'] and not st.get('stopped') else 'warn'
+            verdict(lvl, 'הועתקו %d קבצים מתוך %d (%.1f GB)' % (st['copied'], st['files'], st['bytes'] / 1e9),
+                    'נשמרו עם שמות ותיקיות ב: %s%s' % (dest, extra))
+            if st['copied']:
+                try:
+                    os.startfile(dest)
+                except Exception:
+                    pass
+        run(work, done)
+
+    def start_restore():
+        try:
+            disk = pick_disk()
+            cand = pick_cand()
+        except ValueError as e:
+            verdict('warn', str(e), '')
+            return
+        if cand['src'] != 'lost':
+            verdict('warn', 'המחיצה הזאת כבר מופיעה בטבלה', 'שחזור רשומה נועד למחיצה אבודה שלא מופיעה בטבלה.')
+            return
+        if not cand.get('sectors'):
+            verdict('warn', 'גודל המחיצה לא ידוע', 'לא ניתן לשחזר רשומה בלי גודל מדויק.')
+            return
+        try:
+            fh, length, rd, ss = open_reader(disk)
+            try:
+                sec0 = rd.read(0, ss)
+            finally:
+                fh.close()
+            new0, slot = pe.mbr_backup_and_entry(sec0, ss, cand['lba'], cand['sectors'])
+        except pe.Hung:
+            verdict('stop', 'ההתקן הפסיק להגיב', 'נתק, חבר שוב ונסה שוב.')
+            return
+        except Exception as e:
+            verdict('stop', 'שחזור לא אפשרי כאן', str(e))
+            return
+        desk = v4.desktop_dir() if hasattr(v4, 'desktop_dir') else os.path.join(os.path.expanduser('~'), 'Desktop')
+        try:
+            os.makedirs(desk, exist_ok=True)
+        except Exception:
+            desk = os.path.expanduser('~')
+        bak = os.path.join(desk, 'גיבוי סקטור 0 דיסק %d %s.bin' % (disk['Number'], datetime.datetime.now().strftime('%Y-%m-%d %H-%M-%S')))
+        try:
+            with open(bak, 'wb') as o:
+                o.write(sec0)
+        except Exception as e:
+            verdict('stop', 'לא הצלחתי לשמור גיבוי', 'לא כותבים בלי גיבוי. %s' % e)
+            return
+        msg = ('זו פעולת הכתיבה היחידה בכלי, והיא כותבת לדיסק מספר %d.\n\n'
+               'מה ייכתב: רשומת מחיצה חדשה (רשומה %d בטבלת MBR) שמצביעה על מחיצת ה-NTFS שנמצאה, '
+               'התחלה %.1f GB, גודל %.1f GB.\n'
+               'גיבוי של סקטור 0 נשמר במחשב ב:\n%s\n\n'
+               'אחרי הכתיבה צריך לנתק את הכונן ולחבר שוב כדי ש-Windows יקרא את הטבלה מחדש.\n\n'
+               'לכתוב את הרשומה?') % (disk['Number'], slot + 1, cand['lba'] * ss / 1e9, cand['sectors'] * ss / 1e9, bak)
+        if not messagebox.askyesno(he('אישור כתיבה לדיסק'), he(msg), parent=win, default='no', icon='warning'):
+            verdict('info', 'הכתיבה בוטלה', 'לא נכתב כלום לכונן. הגיבוי נשאר ב: ' + bak)
+            return
+        verdict('info', 'כותב את רשומת המחיצה...', 'שניות ספורות.')
+
+        def work():
+            path = v4.device_path(disk['Number'])
+            fh = with_timeout(lambda: v4.open_raw_disk(path, ss, True), 20, 'פתיחה לכתיבה')
+            try:
+                fh.seek(0)
+                fh.write(new0)
+                fh.flush()
+                try:
+                    os.fsync(fh.fileno())
+                except Exception:
+                    pass
+                fh.seek(0)
+                back = fh.read(len(new0))
+            finally:
+                fh.close()
+            return back[:512] == new0[:512]
+
+        def done(ok):
+            if ok:
+                log('רשומת מחיצה נכתבה: רשומה %d, התחלה LBA %d, גודל %d סקטורים. גיבוי: %s' % (slot + 1, cand['lba'], cand['sectors'], bak))
+                verdict('ok', 'רשומת המחיצה שוחזרה',
+                        'נכתבה רשומה %d בטבלת MBR. עכשיו: נתק את הכונן, חבר שוב, ובדוק ש-Windows מציג את הכונן עם הקבצים.\nגיבוי סקטור 0 נשמר ב: %s' % (slot + 1, bak))
+            else:
+                verdict('stop', 'הכתיבה לא אומתה', 'מה שנקרא אחרי הכתיבה לא זהה. ייתכן שהכתיבה נחסמה. הגיבוי ב: ' + bak)
         run(work, done)
 
     b_list = app.button(bar, 'רענן רשימה', lambda: refresh_list(), 'link')
