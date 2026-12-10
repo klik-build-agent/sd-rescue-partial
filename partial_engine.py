@@ -1,0 +1,496 @@
+"""Read-only engine for a disk that Windows shows only partially.
+Nothing here ever writes to the device. Works on any object with
+seek(sector-aligned offset) / read(n) (the raw disk of SD-Rescue, or a plain file in tests)."""
+import os, struct, time
+
+MB = 1 << 20
+FS_NAMES = {'NTFS': 'NTFS', 'EXFAT': 'exFAT', 'FAT32': 'FAT32', 'FAT16': 'FAT16', 'FAT12': 'FAT12'}
+MP4_BOXES = {b'ftyp', b'moov', b'mdat', b'free', b'skip', b'wide', b'uuid', b'pnot', b'junk', b'udta', b'meta', b'moof', b'mfra', b'sidx', b'styp'}
+
+
+class Stopped(Exception):
+    pass
+
+
+class Hung(BaseException):
+    """The device stopped answering. BaseException so no 'except Exception' swallows it."""
+
+
+class Reader:
+    """Aligned, error-tolerant reader. Bad sectors come back as zeros and are counted."""
+
+    def __init__(self, fh, length, ss, timeout=None):
+        self.fh, self.length, self.ss, self.timeout = fh, length, ss, timeout
+        self.bad = []          # sector numbers that failed
+        self.last_error = ''
+
+    def _raw(self, off, n):
+        if not self.timeout:
+            self.fh.seek(off)
+            return self.fh.read(n)
+        import threading
+        box = []
+
+        def work():
+            try:
+                self.fh.seek(off)
+                box.append(('ok', self.fh.read(n)))
+            except Exception as e:
+                box.append(('err', e))
+        t = threading.Thread(target=work, daemon=True)
+        t.start()
+        t.join(self.timeout)
+        if t.is_alive():
+            raise Hung('read at %d did not return in %ds' % (off, self.timeout))
+        if box[0][0] == 'err':
+            raise box[0][1]
+        return box[0][1]
+
+    def read(self, off, n):
+        """Read n bytes at any offset; returns bytes (shorter at end of device)."""
+        ss = self.ss
+        start = off - off % ss
+        end = min(self.length - self.length % ss, ((off + n + ss - 1) // ss) * ss)
+        if end <= start:
+            return b''
+        data = self._read_aligned(start, end - start)
+        return data[off - start: off - start + n]
+
+    def _read_aligned(self, start, size):
+        try:
+            data = self._raw(start, size)
+            if data is not None and len(data) == size:
+                return data
+            if data and len(data) < size:
+                # short read: treat the rest as unreadable
+                return data + self._sectorwise(start + len(data), size - len(data))
+        except Exception as e:
+            self.last_error = str(e)
+        if size <= self.ss:
+            self._mark_bad(start)
+            return bytes(size)
+        if size > 64 * 1024:
+            half = (size // self.ss // 2) * self.ss
+            return self._read_aligned(start, half) + self._read_aligned(start + half, size - half)
+        return self._sectorwise(start, size)
+
+    def _sectorwise(self, start, size):
+        out = []
+        for o in range(start, start + size, self.ss):
+            try:
+                d = self._raw(o, self.ss)
+                if d is None or len(d) != self.ss:
+                    raise OSError('short read')
+                out.append(d)
+            except Exception as e:
+                self.last_error = str(e)
+                self._mark_bad(o)
+                out.append(bytes(self.ss))
+        return b''.join(out)
+
+    def _mark_bad(self, off):
+        s = off // self.ss
+        if len(self.bad) < 100000:
+            self.bad.append(s)
+
+
+def le(b, o, n):
+    return int.from_bytes(b[o:o + n], 'little')
+
+
+def identify_boot(sec, ss):
+    """Return (fsname, volume_sectors or None) if sec looks like a filesystem boot sector, else None."""
+    if len(sec) < 512:
+        return None
+    if sec[510:512] != b'\x55\xaa' and sec[3:11] not in (b'NTFS    ', b'EXFAT   '):
+        return None
+    oem = sec[3:11]
+    if oem == b'NTFS    ':
+        return ('NTFS', le(sec, 40, 8) + 1)
+    if oem == b'EXFAT   ':
+        return ('exFAT', le(sec, 72, 8))
+    if sec[82:90] == b'FAT32   ':
+        total = le(sec, 19, 2) or le(sec, 32, 4)
+        return ('FAT32', total)
+    if sec[54:59] == b'FAT16' or sec[54:59] == b'FAT12':
+        total = le(sec, 19, 2) or le(sec, 32, 4)
+        return (FS_NAMES.get(sec[54:59].decode('ascii', 'replace'), 'FAT'), total)
+    return None
+
+
+def parse_partitions(rd, ss, disk_sectors):
+    """Returns (style, [ {start, sectors, kind} ], notes)."""
+    notes = []
+    s0 = rd.read(0, ss)
+    s1 = rd.read(ss, ss)
+    parts = []
+    if s1[:8] == b'EFI PART':
+        ent_lba = le(s1, 72, 8)
+        n = min(le(s1, 80, 4), 256)
+        esz = le(s1, 84, 4) or 128
+        raw = rd.read(ent_lba * ss, n * esz)
+        for i in range(n):
+            e = raw[i * esz:(i + 1) * esz]
+            if len(e) < 48 or e[:16] == bytes(16):
+                continue
+            first, last = le(e, 32, 8), le(e, 40, 8)
+            parts.append({'start': first, 'sectors': last - first + 1, 'kind': 'GPT'})
+        return 'GPT', parts, notes
+    if s0[510:512] != b'\x55\xaa':
+        if s0.count(0) == len(s0):
+            notes.append('sector0_zero')
+        else:
+            notes.append('no_mbr_sig')
+        return None, parts, notes
+    if identify_boot(s0, ss):
+        return 'SUPERFLOPPY', [{'start': 0, 'sectors': disk_sectors, 'kind': 'whole'}], notes
+    for i in range(4):
+        e = s0[446 + 16 * i: 462 + 16 * i]
+        t, start, cnt = e[4], le(e, 8, 4), le(e, 12, 4)
+        if t == 0 or cnt == 0:
+            continue
+        if t == 0xEE:
+            notes.append('protective_mbr_no_gpt')
+            continue
+        parts.append({'start': start, 'sectors': cnt, 'kind': 'MBR 0x%02X' % t})
+    return 'MBR', parts, notes
+
+
+def hunt_boot_sectors(rd, ss, limit_bytes, stop, progress=None):
+    """Look for filesystem boot sectors anywhere in the first limit_bytes (sector aligned)."""
+    found = []
+    chunk = 4 * MB
+    pos = 0
+    while pos < limit_bytes:
+        if stop():
+            raise Stopped()
+        data = rd.read(pos, min(chunk, limit_bytes - pos))
+        if not data:
+            break
+        for sig, off in ((b'NTFS    ', 3), (b'EXFAT   ', 3), (b'FAT32   ', 82)):
+            i = data.find(sig)
+            while i != -1:
+                s = i - off
+                if s >= 0 and s % ss == 0 and s + ss <= len(data):
+                    ident = identify_boot(data[s:s + ss], ss)
+                    if ident:
+                        found.append({'lba': (pos + s) // ss, 'fs': ident[0], 'sectors': ident[1]})
+                i = data.find(sig, i + 1)
+        pos += chunk
+        if progress:
+            progress(min(pos, limit_bytes) / limit_bytes)
+    # dedupe
+    seen, out = set(), []
+    for f in found:
+        if f['lba'] not in seen:
+            seen.add(f['lba'])
+            out.append(f)
+    return out
+
+
+def sample_surface(rd, ss, length, stop, progress=None, points=48, size=MB):
+    """Read small samples spread over the device. Returns dict."""
+    res = {'ok': 0, 'bad': 0, 'secs': 0.0, 'bytes': 0, 'last_sector_ok': None}
+    usable = length - length % ss
+    if usable <= 0:
+        return res
+    offs = {0, max(usable - size, 0)}
+    for i in range(points):
+        offs.add(((usable - size) * i // max(points - 1, 1)) // ss * ss if usable > size else 0)
+    for k, o in enumerate(sorted(offs)):
+        if stop():
+            raise Stopped()
+        before = len(rd.bad)
+        t = time.time()
+        d = rd.read(o, min(size, usable - o))
+        res['secs'] += time.time() - t
+        res['bytes'] += len(d)
+        if len(rd.bad) > before:
+            res['bad'] += 1
+        else:
+            res['ok'] += 1
+        if progress:
+            progress((k + 1) / len(offs))
+    before = len(rd.bad)
+    rd.read(usable - ss, ss)
+    res['last_sector_ok'] = len(rd.bad) == before
+    return res
+
+
+def analyze(rd, ss, length, log, stop, progress=None):
+    """Full read-only analysis. Returns dict with findings and a verdict (level, title, detail)."""
+    disk_sectors = length // ss
+    f = {'length': length, 'ss': ss}
+    style, parts, notes = parse_partitions(rd, ss, disk_sectors)
+    f['style'], f['parts'], f['notes'] = style, parts, notes
+    log('טבלת מחיצות: %s, %d מחיצות, הערות: %s' % (style, len(parts), notes))
+    for p in parts:
+        sec = rd.read(p['start'] * ss, ss)
+        ident = identify_boot(sec, ss)
+        p['boot'] = ident
+        end = p['start'] + p['sectors']
+        p['beyond_disk'] = end > disk_sectors + 8
+        p['zero'] = sec.count(0) == len(sec)
+        log('מחיצה @%d (%s): גודל %.2f GB, מערכת קבצים בסקטור הראשון: %s%s%s' % (
+            p['start'], p['kind'], p['sectors'] * ss / 1e9, ident[0] if ident else 'לא מזוהה',
+            ', ריק (אפסים)' if p['zero'] else '', ', חורגת מגודל ההתקן' if p['beyond_disk'] else ''))
+        if ident and ident[1] and ident[1] * ss > length + ss * 16:
+            p['fs_bigger_than_disk'] = True
+            log('  המערכת קבצים מצהירה על %.2f GB, יותר ממה שההתקן מדווח' % (ident[1] * ss / 1e9))
+    if progress:
+        progress(0.05)
+    f['hunt'] = hunt_boot_sectors(rd, ss, min(length, 256 * MB), stop,
+                                  (lambda x: progress(0.05 + 0.4 * x)) if progress else None)
+    table_starts = {p['start'] for p in parts}
+    f['hidden'] = [h for h in f['hunt'] if h['lba'] not in table_starts and h['lba'] != 0]
+    for h in f['hunt']:
+        log('נמצא סקטור אתחול %s ב-LBA %d (%.2f GB)%s' % (
+            h['fs'], h['lba'], (h['sectors'] or 0) * ss / 1e9,
+            '' if h['lba'] in table_starts or h['lba'] == 0 else '  <- לא מופיע בטבלת המחיצות'))
+    f['surface'] = sample_surface(rd, ss, length, stop,
+                                  (lambda x: progress(0.45 + 0.55 * x)) if progress else None)
+    sf = f['surface']
+    mbps = (sf['bytes'] / MB) / sf['secs'] if sf['secs'] > 0.05 else 0
+    log('בדיקת קריאה: %d נקודות תקינות, %d עם שגיאה, מהירות ממוצעת %.1f MB/s, סקטור אחרון %s' % (
+        sf['ok'], sf['bad'], mbps, 'נקרא' if sf['last_sector_ok'] else 'לא נקרא'))
+    f['verdict'] = verdict(f, ss, length)
+    return f
+
+
+def verdict(f, ss, length):
+    sf = f['surface']
+    parts = f['parts']
+    if sf['bad'] and sf['ok'] <= sf['bad']:
+        return ('stop', 'ההתקן עצמו לא נקרא כמו שצריך',
+                'חלק גדול מנקודות הבדיקה נכשלו בקריאה. זה נראה כמו כרטיס או כונן פגום פיזית, ותיקון תוכנה לא יעזור. אל תכתוב עליו. אפשר לנסות להציל קבצים (חיפוש קבצים) ולהפסיק אם יש הרבה שגיאות.')
+    good = [p for p in parts if p.get('boot') and not p.get('beyond_disk') and not p.get('fs_bigger_than_disk')]
+    if good:
+        return ('info', 'טבלת המחיצות ומערכת הקבצים נראות תקינות',
+                'אם Windows עדיין מציג אותו חלקית, ייתכן שזה עניין של חיבור או הרשאות ולא של הכונן. נסה כבל או יציאה אחרת. אפשר גם להציל קבצים בלי קשר למצב הכונן.')
+    if f['hidden'] and (not parts or all(not p.get('boot') for p in parts)):
+        h = f['hidden'][0]
+        return ('warn', 'נמצאה מערכת קבצים %s שלא מופיעה בטבלת המחיצות' % h['fs'],
+                'סימן שהטבלה נפגעה אבל הנתונים עצמם נראים קיימים. שחזור הטבלה דורש כתיבה לכונן, ולכן לא נעשה כאן. אפשר כבר עכשיו להציל תמונות וסרטונים לתיקייה במחשב, ואחר כך נחליט על תיקון.')
+    if any(p.get('fs_bigger_than_disk') or p.get('beyond_disk') for p in parts):
+        return ('warn', 'הכונן מדווח על גודל קטן ממה שהוגדר בו',
+                'המחיצה או מערכת הקבצים מצהירה על גודל גדול מהגודל ש-Windows רואה. זה קורה בכרטיסים פגומים או מזויפים. עדיף להציל קבצים עכשיו ולא לכתוב עליו.')
+    if parts and all(p.get('zero') for p in parts):
+        return ('warn', 'המחיצה קיימת אבל ריקה בהתחלה',
+                'סקטור האתחול נמחק. בדוק עם "תקן" בחלון הראשי אם יש גיבוי של סקטור האתחול. אפשר גם להציל קבצים כאן.')
+    if f['style'] is None:
+        return ('warn', 'אין טבלת מחיצות מזוהה',
+                'ההתחלה של הכונן ריקה או לא מוכרת, ולא נמצאה מערכת קבצים בתחילתו. אפשר להציל תמונות וסרטונים לתיקייה במחשב.')
+    return ('warn', 'מערכת הקבצים לא מזוהה',
+            'לא נמצא סקטור אתחול תקין. אפשר להציל תמונות וסרטונים לתיקייה במחשב, ובמקביל ניתן לנסות "אבחן" בחלון הראשי.')
+
+
+# ---------------- carving (read-only on the device, writes only to the chosen folder) -------------
+
+def jpeg_length(rd, off, maxlen=40 * MB):
+    """Walk JPEG segments from off; returns total length or None if it does not parse."""
+    pos = off + 2
+    buf = rd.read(off, 64 * 1024)
+    base = off
+
+    def need(p, n):
+        nonlocal buf, base
+        if p < base or p + n > base + len(buf):
+            base = p
+            buf = rd.read(p, max(n, 256 * 1024))
+        return buf[p - base:p - base + n]
+    while pos - off < maxlen:
+        h = need(pos, 4)
+        if len(h) < 2 or h[0] != 0xFF:
+            return None
+        m = h[1]
+        if m == 0xD9:
+            return pos + 2 - off
+        if m == 0xD8 or 0xD0 <= m <= 0xD7 or m == 0x01:
+            pos += 2
+            continue
+        if len(h) < 4:
+            return None
+        seglen = int.from_bytes(h[2:4], 'big')
+        if seglen < 2:
+            return None
+        pos += 2 + seglen
+        if m == 0xDA:      # entropy-coded data follows
+            while pos - off < maxlen:
+                chunk = need(pos, 256 * 1024)
+                if not chunk:
+                    return None
+                i = 0
+                while True:
+                    i = chunk.find(b'\xff', i)
+                    if i == -1 or i + 1 >= len(chunk):
+                        break
+                    nb = chunk[i + 1]
+                    if nb == 0 or 0xD0 <= nb <= 0xD7 or nb == 0xFF:
+                        i += 1 if nb == 0xFF else 2
+                        continue
+                    break
+                if i == -1 or i + 1 >= len(chunk):
+                    pos += max(len(chunk) - 1, 1)
+                    if len(chunk) < 2:
+                        return None
+                    continue
+                pos += i
+                break
+    return None
+
+
+def mp4_length(rd, off, length, maxlen=16 * 1024 * MB):
+    """off points at the start of the ftyp box. Walk top-level boxes."""
+    pos = off
+    first = True
+    saw_moov = saw_mdat = False
+    while pos - off < maxlen and pos + 8 <= length:
+        h = rd.read(pos, 16)
+        if len(h) < 8:
+            break
+        size = int.from_bytes(h[:4], 'big')
+        typ = h[4:8]
+        if typ not in MP4_BOXES:
+            break
+        if first and typ != b'ftyp':
+            return None
+        if size == 1:
+            if len(h) < 16:
+                break
+            size = int.from_bytes(h[8:16], 'big')
+        elif size == 0:
+            break
+        if size < 8 or pos + size > length:
+            break
+        first = False
+        saw_moov |= typ == b'moov'
+        saw_mdat |= typ == b'mdat'
+        pos += size
+    total = pos - off
+    if total < 1024 or not (saw_moov and saw_mdat):
+        return None
+    return total
+
+
+def copy_out(rd, off, n, path, stop):
+    with open(path, 'wb') as out:
+        done = 0
+        while done < n:
+            if stop():
+                break
+            d = rd.read(off + done, min(8 * MB, n - done))
+            if not d:
+                break
+            out.write(d)
+            done += len(d)
+    return done
+
+
+def carve(rd, ss, length, dest, log, stop, progress, free_check, min_jpeg=30 * 1024, max_files=200000):
+    """Scan the whole device read-only, save JPEG / MP4 / MOV files into dest."""
+    os.makedirs(dest, exist_ok=True)
+    stats = {'jpg': 0, 'mp4': 0, 'bytes': 0, 'skipped_small': 0, 'stopped': False}
+    chunk = 8 * MB
+    pos = 0
+    resume = 0
+    t0 = time.time()
+    usable = length - length % ss
+    while pos < usable:
+        if stop():
+            stats['stopped'] = True
+            break
+        data = rd.read(pos, chunk)
+        if not data:
+            break
+        cands = []
+        i = data.find(b'\xff\xd8\xff')
+        while i != -1:
+            cands.append((pos + i, 'jpg'))
+            i = data.find(b'\xff\xd8\xff', i + 1)
+        i = data.find(b'ftyp', 4)
+        while i != -1:
+            cands.append((pos + i - 4, 'mp4'))
+            i = data.find(b'ftyp', i + 1)
+        for a, kind in sorted(cands):
+            if a < resume:
+                continue
+            if stop():
+                stats['stopped'] = True
+                break
+            if kind == 'jpg':
+                n = jpeg_length(rd, a)
+                if not n:
+                    continue
+                if n < min_jpeg:
+                    stats['skipped_small'] += 1
+                    resume = a + n
+                    continue
+                ext = 'jpg'
+            else:
+                n = mp4_length(rd, a, usable)
+                if not n:
+                    continue
+                brand = rd.read(a + 8, 4)
+                ext = 'mov' if brand == b'qt  ' else 'mp4'
+            if not free_check(n):
+                log('נעצר: נגמר המקום בתיקיית היעד')
+                stats['stopped'] = True
+                stats['nospace'] = True
+                break
+            stats[('jpg' if kind == 'jpg' else 'mp4')] += 1
+            idx = stats['jpg'] + stats['mp4']
+            name = '%s_%06d.%s' % ('תמונה' if kind == 'jpg' else 'וידאו', idx, ext)
+            wrote = copy_out(rd, a, n, os.path.join(dest, name), stop)
+            stats['bytes'] += wrote
+            resume = a + n
+            log('נשמר %s  (LBA %d, %.1f MB)' % (name, a // ss, n / MB))
+            if idx >= max_files:
+                stats['stopped'] = True
+                break
+        if stats['stopped']:
+            break
+        nxt = pos + chunk - 16
+        if resume > nxt:
+            nxt = resume
+        pos = nxt - nxt % ss
+        if progress:
+            el = time.time() - t0
+            progress(min(pos / usable, 1), stats, el)
+    if progress:
+        progress(min(pos / usable, 1), stats, time.time() - t0)
+    return stats
+
+
+def find_readable_end(rd, ss, stop, log, max_bytes=4 << 40):
+    """When the size is unknown: find roughly where reads stop working (doubling, then bisect)."""
+    def ok(off):
+        try:
+            d = rd._raw(off - off % ss, ss)
+            return bool(d) and len(d) == ss
+        except Hung:
+            raise
+        except Exception:
+            return False
+    if not ok(0):
+        return 0
+    lo, hi = 0, 1 << 30
+    while hi < max_bytes:
+        if stop():
+            raise Stopped()
+        if ok(hi):
+            lo, hi = hi, hi * 2
+        else:
+            break
+    else:
+        return max_bytes
+    while hi - lo > 64 * MB:
+        if stop():
+            raise Stopped()
+        mid = (lo + hi) // 2
+        mid -= mid % ss
+        if ok(mid):
+            lo = mid
+        else:
+            hi = mid
+    log('הגודל לא ידוע להתקן. הקריאה עובדת עד בערך %.2f GB' % (lo / 1e9))
+    return lo - lo % ss
