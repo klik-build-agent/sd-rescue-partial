@@ -1,0 +1,40 @@
+name: build
+on: [workflow_dispatch, push]
+permissions:
+  contents: write
+jobs:
+  win:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install pyinstaller pillow pyinstxtractor-ng
+      - name: Get v4 compiled module from the published SD-Rescue.exe
+        shell: pwsh
+        run: |
+          Invoke-WebRequest -Uri https://kalim-control.pages.dev/f/af14e076530541c3/SD-Rescue.exe -OutFile SD-Rescue-v4.exe
+          (Get-FileHash SD-Rescue-v4.exe -Algorithm SHA256).Hash
+          python -m pyinstxtractor_ng SD-Rescue-v4.exe
+          Copy-Item SD-Rescue-v4.exe_extracted\SD-Rescue.pyc SD-Rescue.pyc
+          Get-Item SD-Rescue.pyc | Select-Object Length
+      - name: Test on a real virtual disk
+        run: python wintest.py
+      - name: Build exe
+        run: pyinstaller --onefile --windowed --name SD-Rescue-Partial --add-data "SD-Rescue.pyc;v4" --hidden-import base64 --hidden-import json --hidden-import struct --hidden-import subprocess --hidden-import ctypes.wintypes --hidden-import tkinter.filedialog --hidden-import tkinter.ttk sdr_partial.py
+      - name: Smoke start
+        shell: pwsh
+        run: |
+          $p = Start-Process -FilePath dist\SD-Rescue-Partial.exe -PassThru
+          Start-Sleep -Seconds 12
+          if ($p.HasExited) { Write-Error "exe exited early: $($p.ExitCode)"; exit 1 }
+          Write-Host "exe still running after 12s"
+          Stop-Process -Id $p.Id -Force
+          Get-ChildItem dist
+      - name: Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create v1 dist\SD-Rescue-Partial.exe --title v1 --notes "build" --repo ${{ github.repository }}
