@@ -106,6 +106,8 @@ def identify_boot(sec, ss):
         return None
     oem = sec[3:11]
     if oem == b'NTFS    ':
+        if le(sec, 11, 2) not in (512, 1024, 2048, 4096) or sec[13] == 0 or sec[13] & (sec[13] - 1):
+            return None
         return ('NTFS', le(sec, 40, 8) + 1)
     if oem == b'EXFAT   ':
         return ('exFAT', le(sec, 72, 8))
@@ -237,18 +239,27 @@ def analyze(rd, ss, length, log, stop, progress=None):
         if ident and ident[1] and ident[1] * ss > length + ss * 16:
             p['fs_bigger_than_disk'] = True
             log('  המערכת קבצים מצהירה על %.2f GB, יותר ממה שההתקן מדווח' % (ident[1] * ss / 1e9))
+    covered = sum(p['sectors'] for p in parts if not p.get('beyond_disk')) * ss
+    f['covered'] = covered
+    f['gap'] = max(length - covered, 0)
+    log('הטבלה מכסה %.2f GB מתוך %.2f GB. לא מוקצה: %.2f GB' % (covered / 1e9, length / 1e9, f['gap'] / 1e9))
     if progress:
-        progress(0.05)
+        progress(0.02)
     f['hunt'] = hunt_boot_sectors(rd, ss, min(length, 256 * MB), stop,
-                                  (lambda x: progress(0.05 + 0.4 * x)) if progress else None)
+                                  (lambda x: progress(0.02 + 0.28 * x)) if progress else None)
     table_starts = {p['start'] for p in parts}
     f['hidden'] = [h for h in f['hunt'] if h['lba'] not in table_starts and h['lba'] != 0]
+    f['lost'] = []
+    if f['gap'] > max(1 << 30, length // 50) or f['hidden']:
+        log('יש מקום לא מוקצה גדול או מערכת קבצים מחוץ לטבלה. סורק את כל הדיסק לחיפוש מחיצה אבודה (זה לוקח זמן, אפשר לעצור)...')
+        f['lost'] = scan_lost(rd, ss, length, parts, stop, log,
+                              (lambda x: progress(0.3 + 0.5 * x)) if progress else None)
     for h in f['hunt']:
         log('נמצא סקטור אתחול %s ב-LBA %d (%.2f GB)%s' % (
             h['fs'], h['lba'], (h['sectors'] or 0) * ss / 1e9,
             '' if h['lba'] in table_starts or h['lba'] == 0 else '  <- לא מופיע בטבלת המחיצות'))
     f['surface'] = sample_surface(rd, ss, length, stop,
-                                  (lambda x: progress(0.45 + 0.55 * x)) if progress else None)
+                                  (lambda x: progress(0.8 + 0.2 * x)) if progress else None)
     sf = f['surface']
     mbps = (sf['bytes'] / MB) / sf['secs'] if sf['secs'] > 0.05 else 0
     log('בדיקת קריאה: %d נקודות תקינות, %d עם שגיאה, מהירות ממוצעת %.1f MB/s, סקטור אחרון %s' % (
@@ -263,6 +274,14 @@ def verdict(f, ss, length):
     if sf['bad'] and sf['ok'] <= sf['bad']:
         return ('stop', 'ההתקן עצמו לא נקרא כמו שצריך',
                 'חלק גדול מנקודות הבדיקה נכשלו בקריאה. זה נראה כמו כרטיס או כונן פגום פיזית, ותיקון תוכנה לא יעזור. אל תכתוב עליו. אפשר לנסות להציל קבצים (חיפוש קבצים) ולהפסיק אם יש הרבה שגיאות.')
+    big_gap = f.get('gap', 0) > max(1 << 30, length // 50)
+    if f.get('lost'):
+        h = max(f['lost'], key=lambda x: x['sectors'] or 0)
+        return ('warn', 'נמצאה מחיצה אבודה: %s בגודל %.1f GB' % (h['fs'], (h['sectors'] or 0) * ss / 1e9),
+                'הטבלה מכסה רק %.1f GB מתוך %.1f GB, והשאר לא מוקצה. זו כנראה הסיבה שהכונן מופיע חלקית. הנתונים נראים קיימים. אפשר להעתיק קבצים ממנה בקריאה בלבד (עם שמות ותיקיות), ורק אחר כך, בנפרד ובאישור שלך, לשחזר את רשומת המחיצה.' % (f['covered'] / 1e9, length / 1e9))
+    if big_gap:
+        return ('warn', 'רק %.1f GB מתוך %.1f GB מוקצים בטבלת המחיצות' % (f['covered'] / 1e9, length / 1e9),
+                'רוב הכונן לא מוקצה, ולכן Windows לא מציג אותו כמו שצריך. לא נמצאה מערכת קבצים אבודה בסריקה לפי גבולות 1MB. ייתכן שהתחילה במקום אחר או נפגעה. אפשר להציל תמונות וסרטונים בסריקה מלאה, וזה לא כותב כלום.')
     good = [p for p in parts if p.get('boot') and not p.get('beyond_disk') and not p.get('fs_bigger_than_disk')]
     if good:
         return ('info', 'טבלת המחיצות ומערכת הקבצים נראות תקינות',
@@ -494,3 +513,119 @@ def find_readable_end(rd, ss, stop, log, max_bytes=4 << 40):
             hi = mid
     log('הגודל לא ידוע להתקן. הקריאה עובדת עד בערך %.2f GB' % (lo / 1e9))
     return lo - lo % ss
+
+
+def part_end_lba(p):
+    return p['start'] + p['sectors']
+
+
+def scan_lost(rd, ss, length, parts, stop, log, progress=None):
+    """Find filesystems that are not in the partition table.
+    1) right after each known partition (every sector, up to 256MB)
+    2) NTFS backup boot sector near the end of the device (gives the exact start)
+    3) every 1MB boundary over the whole device (one sector read each)
+    4) classic 63-sector offsets in the first 2GB."""
+    found = {}
+    known = [(p['start'], part_end_lba(p)) for p in parts]
+
+    def inside(lba):
+        return any(a <= lba < b for a, b in known)
+
+    def add(lba, fs, sectors, how):
+        if lba in found or inside(lba):
+            return
+        found[lba] = {'lba': lba, 'fs': fs, 'sectors': sectors, 'how': how}
+        log('נמצאה מחיצה אבודה: %s, התחלה LBA %d (%.2f GB מההתחלה), גודל %.2f GB [%s]' % (
+            fs, lba, lba * ss / 1e9, (sectors or 0) * ss / 1e9, how))
+
+    usable = length - length % ss
+    total_sectors = usable // ss
+    # 1) neighbourhood of known partitions
+    for a, b in known:
+        if stop():
+            raise Stopped()
+        start = b * ss
+        end = min(usable, start + 256 * MB)
+        pos = start
+        while pos < end:
+            if stop():
+                raise Stopped()
+            data = rd.read(pos, min(4 * MB, end - pos))
+            if not data:
+                break
+            for sig, off in ((b'NTFS    ', 3), (b'EXFAT   ', 3), (b'FAT32   ', 82)):
+                i = data.find(sig)
+                while i != -1:
+                    sidx = i - off
+                    if sidx >= 0 and sidx % ss == 0 and sidx + ss <= len(data):
+                        ident = identify_boot(data[sidx:sidx + ss], ss)
+                        if ident:
+                            add((pos + sidx) // ss, ident[0], ident[1], 'אחרי המחיצה הקיימת')
+                    i = data.find(sig, i + 1)
+            pos += 4 * MB
+    if progress:
+        progress(0.05)
+    # 2) NTFS backup boot sector near the end
+    tail = min(usable, 4 * MB)
+    data = rd.read(usable - tail, tail)
+    i = data.find(b'NTFS    ')
+    while i != -1:
+        sidx = i - 3
+        if sidx >= 0 and sidx % ss == 0 and sidx + ss <= len(data):
+            ident = identify_boot(data[sidx:sidx + ss], ss)
+            if ident and ident[0] == 'NTFS':
+                lba_b = (usable - tail + sidx) // ss
+                start = lba_b - (ident[1] - 1)
+                if start >= 0:
+                    prim = identify_boot(rd.read(start * ss, ss), ss)
+                    add(start, 'NTFS', ident[1], 'עותק גיבוי בסוף הדיסק' + (' + התחלה תקינה' if prim else ' (ההתחלה פגומה)'))
+        i = data.find(b'NTFS    ', i + 1)
+    if progress:
+        progress(0.08)
+    # 3) every 1MB boundary
+    step = max((MB // ss), 1)
+    n_steps = total_sectors // step
+    t0 = time.time()
+    for k in range(1, n_steps):
+        if stop():
+            raise Stopped()
+        lba = k * step
+        if inside(lba) or lba in found:
+            continue
+        sec = rd.read(lba * ss, ss)
+        ident = identify_boot(sec, ss)
+        if ident:
+            add(lba, ident[0], ident[1], 'סריקה לפי גבולות 1MB')
+        if progress and k % 2000 == 0:
+            progress(0.08 + 0.9 * k / n_steps)
+    # 4) legacy 63-sector alignment
+    for k in range(0, min(total_sectors, (2 << 30) // ss) // 2048 + 1):
+        lba = k * 2048 + 63
+        if lba >= total_sectors or inside(lba):
+            continue
+        if stop():
+            raise Stopped()
+        ident = identify_boot(rd.read(lba * ss, ss), ss)
+        if ident:
+            add(lba, ident[0], ident[1], 'היסט 63 סקטורים')
+    if progress:
+        progress(1.0)
+    return sorted(found.values(), key=lambda x: x['lba'])
+
+
+def mbr_backup_and_entry(sec0, ss, lba, sectors):
+    """Return the new sector 0 bytes with a type-07 entry in the first free MBR slot. Raises ValueError."""
+    if sec0[510:512] != b'\x55\xaa':
+        raise ValueError('סקטור 0 הוא לא MBR תקין')
+    if sec0[512 - 66 + 4:512 - 66 + 5] == b'\xee' or any(sec0[446 + 16 * i + 4] == 0xEE for i in range(4)):
+        raise ValueError('דיסק GPT: שחזור רשומה לא נתמך כאן')
+    if lba >= 2 ** 32 or sectors >= 2 ** 32:
+        raise ValueError('המחיצה גדולה מדי לטבלת MBR')
+    for i in range(4):
+        e = sec0[446 + 16 * i: 462 + 16 * i]
+        if e[4] == 0 and le(e, 8, 4) == 0 and le(e, 12, 4) == 0:
+            new = bytearray(sec0)
+            entry = bytes([0x00, 0xFE, 0xFF, 0xFF, 0x07, 0xFE, 0xFF, 0xFF]) + struct.pack('<II', lba, sectors)
+            new[446 + 16 * i: 462 + 16 * i] = entry
+            return bytes(new), i
+    raise ValueError('אין מקום פנוי בטבלת המחיצות (ארבע רשומות תפוסות)')
