@@ -23,7 +23,7 @@ jobs:
       - name: Test on a real virtual disk
         run: python wintest.py
       - name: Build exe
-        run: pyinstaller --onefile --windowed --name SD-Rescue-Partial --add-data "v4\SD-Rescue.pyc;v4" --hidden-import base64 --hidden-import json --hidden-import struct --hidden-import subprocess --hidden-import ctypes.wintypes --hidden-import tkinter.filedialog --hidden-import tkinter.ttk sdr_partial.py
+        run: pyinstaller --onefile --windowed --name SD-Rescue-Partial --add-data "v4\SD-Rescue.pyc;v4" --hidden-import base64 --hidden-import json --hidden-import struct --hidden-import subprocess --hidden-import ctypes.wintypes --hidden-import tkinter.filedialog --hidden-import tkinter.ttk --hidden-import tkinter.messagebox sdr_partial.py
       - name: Smoke start
         shell: pwsh
         run: |
