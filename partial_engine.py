@@ -626,15 +626,17 @@ def scan_lost(rd, ss, length, parts, stop, log, progress=None, full=True):
                         continue
                     match = next((pp for pp in parts if abs(pp['start'] - start) < 2048), None)
                     if match is not None and ident[1] > match['sectors'] + 16:
+                        # the table entry limits less than the filesystem declares: the entry is the
+                        # broken thing, so offer the backup's parameters even when the primary boot
+                        # is intact and full-size (shrunk-entry case, like the phase-4 test disk)
                         boot_bytes = rd.read(lba_b * ss, ss)
-                        if not prim or (prim[1] or 0) < ident[1] - 16:
-                            found[lba_b] = {'lba': start, 'fs': 'NTFS', 'sectors': ident[1],
-                                            'how': 'עותק גיבוי בסוף הדיסק, גדול מהמחיצה הקיימת',
-                                            'boot': boot_bytes, 'from_backup': True}
-                            log('נמצא בסוף הדיסק עותק גיבוי של סקטור אתחול NTFS שמצהיר על %.1f GB מהתחלה %.2f GB. המחיצה המקורית כיסתה כמעט את כל הדיסק, וההתחלה שלה היא כנראה אותה התחלה של המחיצה הקטנה. אפשר לנסות לקרוא את טבלת הקבצים המקורית לפי הפרמטרים של הגיבוי.' % (
-                                ident[1] * ss / 1e9, start * ss / 1e9))
-                            i = data.find(b'NTFS    ', i + 1)
-                            continue
+                        found[lba_b] = {'lba': start, 'fs': 'NTFS', 'sectors': ident[1],
+                                        'how': 'עותק גיבוי בסוף הדיסק, גדול מהמחיצה הקיימת',
+                                        'boot': boot_bytes, 'from_backup': True}
+                        log('נמצא בסוף הדיסק עותק גיבוי של סקטור אתחול NTFS שמצהיר על %.1f GB מהתחלה %.2f GB. המחיצה המקורית כיסתה כמעט את כל הדיסק, וההתחלה שלה היא כנראה אותה התחלה של המחיצה הקטנה. אפשר לנסות לקרוא את טבלת הקבצים המקורית לפי הפרמטרים של הגיבוי.' % (
+                            ident[1] * ss / 1e9, start * ss / 1e9))
+                        i = data.find(b'NTFS    ', i + 1)
+                        continue
                     add(start, 'NTFS', ident[1], 'עותק גיבוי בסוף הדיסק' + (' + התחלה תקינה' if prim else ' (ההתחלה פגומה)'))
         i = data.find(b'NTFS    ', i + 1)
     if progress:
