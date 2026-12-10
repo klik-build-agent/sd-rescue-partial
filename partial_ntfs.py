@@ -15,9 +15,10 @@ class NtfsError(Exception):
 
 
 class Volume:
-    def __init__(self, rd, ss, start_lba):
+    def __init__(self, rd, ss, start_lba, boot=None):
         self.rd, self.ss, self.base = rd, ss, start_lba * ss
-        boot = rd.read(self.base, 512 if ss <= 512 else ss)
+        if boot is None:
+            boot = rd.read(self.base, 512 if ss <= 512 else ss)
         if boot[3:11] != b'NTFS    ':
             raise NtfsError('אין NTFS בתחילת המחיצה')
         self.bps = le(boot, 11, 2)
@@ -193,8 +194,11 @@ def list_files(vol, log, stop):
     return files, records
 
 
-def extract(vol, dest, log, stop, progress, free_check=None):
-    """Copy every in-use file. Returns stats."""
+def extract(vol, dest, log, stop, progress, free_check=None, max_bad=200):
+    """Copy every in-use file. Returns stats.
+    Resume: a manifest (_sd-rescue-resume.jsonl) in dest records every completed file;
+    only manifest-listed files with matching size are skipped, never name/size alone.
+    Aborts early when read errors from the device exceed max_bad sectors."""
     files, _ = list_files(vol, log, stop)
     total = 0
     for _, _, r in files:
@@ -206,6 +210,25 @@ def extract(vol, dest, log, stop, progress, free_check=None):
     st = {'files': len(files), 'copied': 0, 'bytes': 0, 'skipped': 0, 'failed': 0, 'total': total, 'stopped': False}
     done = 0
     t0 = time.time()
+    import json
+    os.makedirs(dest, exist_ok=True)
+    man_path = os.path.join(dest, '_sd-rescue-resume.jsonl')
+    manifest = {}
+    if os.path.exists(man_path):
+        try:
+            with open(man_path, encoding='utf-8') as mf:
+                for line in mf:
+                    try:
+                        e = json.loads(line)
+                        manifest[e['p']] = e['n']
+                    except Exception:
+                        pass
+        except Exception:
+            pass
+    man = open(man_path, 'a', encoding='utf-8')
+    bad0 = len(vol.rd.bad)
+    def too_many_bad():
+        return len(vol.rd.bad) - bad0 >= max_bad
     for n, (i, p, r) in enumerate(files):
         if stop():
             st['stopped'] = True
@@ -215,11 +238,21 @@ def extract(vol, dest, log, stop, progress, free_check=None):
             st['skipped'] += 1
             log('דולג (דחוס או מוצפן): %s' % p)
             continue
+        size = len(d['res']) if 'res' in d else d['size']
         target = os.path.join(dest, *p.split('\\'))
         if os.name == 'nt':
             target = '\\\\?\\' + os.path.abspath(target)
         try:
             os.makedirs(os.path.dirname(target), exist_ok=True)
+            if p in manifest and os.path.exists(target) and os.path.getsize(target) == manifest[p] == size:
+                st.setdefault('existing', 0)
+                st['existing'] += 1
+                done += size
+                continue
+            if os.path.exists(target) and os.path.getsize(target) == size:
+                st.setdefault('existing_unverified', 0)
+                st['existing_unverified'] += 1
+                log('קובץ באותו שם כבר קיים ביעד אבל לא מתועד כהעתקה מוצלחת, מעתיק לשם חדש: %s' % p)
             base, ext = os.path.splitext(target)
             k = 1
             while os.path.exists(target):
@@ -242,11 +275,24 @@ def extract(vol, dest, log, stop, progress, free_check=None):
                 break
             st['copied'] += 1
             st['bytes'] += (len(d['res']) if 'res' in d else d['size'])
+            man.write(json.dumps({'p': p, 'n': size}, ensure_ascii=False) + '\n')
+            man.flush()
+            if st['copied'] % 20 == 0:
+                os.fsync(man.fileno())
+            if too_many_bad():
+                log('יותר מדי שגיאות קריאה מההתקן (%d סקטורים). עוצר כדי לא להחמיר את מצב הדיסק. אפשר להמשיך שוב מאותה נקודה.' % max_bad)
+                st['stopped'] = True
+                st['error_stop'] = True
+                break
         except Exception as e:
             st['failed'] += 1
             log('נכשל: %s (%s)' % (p, e))
         if n % 50 == 0:
             progress(done / max(total, 1), st, time.time() - t0)
     progress(done / max(total, 1), st, time.time() - t0)
+    try:
+        man.close()
+    except Exception:
+        pass
     st['bad'] = len(vol.rd.bad)
     return st
