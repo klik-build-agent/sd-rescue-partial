@@ -31,6 +31,8 @@ def open_partial_window(app, v4):
     manual = tk.Entry(pick, width=5, font=app.f_body)
     manual.pack(side='left')
     tk.Label(pick, text=he('או מספר דיסק ידני:'), font=app.f_small, bg=v4.BG, fg=v4.MUTED).pack(side='left', padx=6)
+    b_img = app.button(pick, 'פתח קובץ אימג\u05f3...', lambda: open_image())
+    b_img.pack(side='left', padx=(10, 0))
 
     info = tk.Label(win, bg=v4.BG, fg=v4.TEXT, font=app.f_body, justify='right', anchor='e',
                     text=he('שלב 1: בדיקה. קוראת את טבלת המחיצות, בודקת כמה מהכונן מוקצה, ומחפשת מחיצה שאבדה לכל אורך הכונן.\nשלב 2: העתקת קבצים מהמחיצה שנמצאה, עם שמות ותיקיות, לתיקייה במחשב.\nשלב 3: הצלת תמונות וסרטונים בסריקה מלאה (גם כשאין מבנה קבצים).\nשלבים 1-3 קריאה בלבד. שלב 4, שחזור רשומת המחיצה, הוא הכתיבה היחידה לכונן והוא מתבצע רק בלחיצה נפרדת ואחרי אישור מפורש.'))
@@ -149,6 +151,9 @@ def open_partial_window(app, v4):
             done(res)
 
     def label(x):
+        if x.get('image'):
+            size = ('%.1f GB' % (x['Size'] / 1e9)) if x.get('Size') else 'גודל לא ידוע'
+            return 'אימג\u05f3: %s  |  %s' % (x['Name'], size)
         size = ('%.1f GB' % (x['Size'] / 1e9)) if x.get('Size') else 'גודל לא ידוע'
         extra = ' [תקוע]' if x.get('Hung') else ''
         if x.get('IsSystem'):
@@ -194,8 +199,27 @@ def open_partial_window(app, v4):
             raise ValueError('בחר התקן מהרשימה')
         return state['disks'][i]
 
+    def open_image():
+        p = filedialog.askopenfilename(parent=win, title=he('בחר קובץ אימג\u05f3 של דיסק'),
+                                       filetypes=[(he('קבצי אימג\u05f3'), '*.img *.dd *.bin *.001'), (he('כל הקבצים'), '*.*')])
+        if not p:
+            return
+        try:
+            sz = os.path.getsize(p)
+        except OSError as e:
+            verdict('warn', 'לא הצלחתי לפתוח את הקובץ', str(e))
+            return
+        entry = {'image': p, 'Number': -1, 'Name': os.path.basename(p), 'Size': sz, 'Bus': 'image',
+                 'Sector': 512, 'IsSystem': False, 'Letters': '', 'State': 'image'}
+        state['disks'] = [x for x in state['disks'] if not x.get('image')] + [entry]
+        combo['values'] = [he(label(x)) for x in state['disks']]
+        combo.current(len(state['disks']) - 1)
+        log('נבחר קובץ אימג\u05f3: %s (%.2f GB). הבדיקה, הסריקות וההעתקה יעבדו על הקובץ בלבד, לא על דיסק פיזי.' % (p, sz / 1e9))
+
     def pick_disk():
         x = chosen()
+        if x.get('image'):
+            return x
         if x.get('IsSystem'):
             raise ValueError('זה דיסק המערכת של המחשב. הכלי לא נוגע בו.')
         if x['Number'] == 0 and x.get('Bus') not in ('USB', 'SD', 'MMC'):
@@ -220,6 +244,12 @@ def open_partial_window(app, v4):
         return box[0][1]
 
     def open_reader(disk):
+        if disk.get('image'):
+            fh = open(disk['image'], 'rb', buffering=0)
+            length = disk.get('Size') or os.path.getsize(disk['image'])
+            ss = 512
+            rd = pe.Reader(fh, length, ss)
+            return fh, length, rd, ss
         ss = int(disk.get('Sector') or 512)
         path = v4.device_path(disk['Number'])
         fh = with_timeout(lambda: v4.open_raw_disk(path, ss, False), 20, 'פתיחת ההתקן')
@@ -244,12 +274,16 @@ def open_partial_window(app, v4):
             fh, length, rd, ss = open_reader(disk)
             diag = {}
             try:
-                log('התקן %s, גודל שנקרא %d בתים (%.2f GB), גודל סקטור %d' % (v4.device_path(disk['Number']), length, length / 1e9, ss))
+                src = disk['image'] if disk.get('image') else v4.device_path(disk['Number'])
+                log('מקור: %s, גודל שנקרא %d בתים (%.2f GB), גודל סקטור %d' % (src, length, length / 1e9, ss))
                 f = pe.analyze(rd, ss, length, log, lambda: state['stop'],
                                lambda x: q.put(('prog', (x, ''))))
             finally:
                 fh.close()
             # Windows-side diagnosis (read-only): signatures, letters, Explorer policy
+            if disk.get('image'):
+                diag = {}
+                return f, diag
             try:
                 mysig = f.get('disk_signature')
                 if mysig:
@@ -523,20 +557,26 @@ def open_partial_window(app, v4):
         except Exception as e:
             verdict('stop', 'לא הצלחתי לשמור גיבוי', 'לא כותבים בלי גיבוי. %s' % e)
             return
-        msg = ('זו פעולת הכתיבה היחידה בכלי, והיא כותבת לדיסק מספר %d.\n\n'
+        target_desc = ('קובץ האימג\u05f3 %s' % disk['image']) if disk.get('image') else ('דיסק מספר %d' % disk['Number'])
+        after_line = ('אחרי הכתיבה אפשר לבדוק את האימג\u05f3: לפתוח אותו שוב כאן בכלי, או לעגן אותו ב-Windows.' if disk.get('image')
+                      else 'אחרי הכתיבה צריך לנתק את הכונן ולחבר שוב כדי ש-Windows יקרא את הטבלה מחדש.')
+        msg = ('זו פעולת הכתיבה היחידה בכלי, והיא כותבת ל%s.\n\n'
                'מה ייכתב: רשומת מחיצה חדשה (רשומה %d בטבלת MBR) שמצביעה על מחיצת ה-NTFS שנמצאה, '
                'התחלה %.1f GB, גודל %.1f GB.\n'
                'גיבוי של סקטור 0 נשמר במחשב ב:\n%s\n\n'
-               'אחרי הכתיבה צריך לנתק את הכונן ולחבר שוב כדי ש-Windows יקרא את הטבלה מחדש.\n\n'
-               'לכתוב את הרשומה?') % (disk['Number'], slot + 1, cand['lba'] * ss / 1e9, cand['sectors'] * ss / 1e9, bak)
+               '%s\n\n'
+               'לכתוב את הרשומה?') % (target_desc, slot + 1, cand['lba'] * ss / 1e9, cand['sectors'] * ss / 1e9, bak, after_line)
         if not messagebox.askyesno(he('אישור כתיבה לדיסק'), he(msg), parent=win, default='no', icon='warning'):
             verdict('info', 'הכתיבה בוטלה', 'לא נכתב כלום לכונן. הגיבוי נשאר ב: ' + bak)
             return
         verdict('info', 'כותב את רשומת המחיצה...', 'שניות ספורות.')
 
         def work():
-            path = v4.device_path(disk['Number'])
-            fh = with_timeout(lambda: v4.open_raw_disk(path, ss, True), 20, 'פתיחה לכתיבה')
+            if disk.get('image'):
+                fh = open(disk['image'], 'r+b', buffering=0)
+            else:
+                path = v4.device_path(disk['Number'])
+                fh = with_timeout(lambda: v4.open_raw_disk(path, ss, True), 20, 'פתיחה לכתיבה')
             try:
                 fh.seek(0)
                 fh.write(new0)
