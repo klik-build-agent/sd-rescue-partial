@@ -673,6 +673,26 @@ def scan_lost(rd, ss, length, parts, stop, log, progress=None, full=True):
     return sorted(found.values(), key=lambda x: x['lba'])
 
 
+def detect_image_ss(fh, length):
+    """Guess the sector size of a raw disk image: 512, then 4096. A candidate wins when the
+    MBR it yields points at a readable filesystem boot sector. Defaults to 512."""
+    for ss in (512, 4096):
+        try:
+            rd = Reader(fh, length, ss)
+            s0 = rd.read(0, ss)
+            if s0[510:512] != b'\x55\xaa':
+                continue
+            for i in range(4):
+                e = s0[446 + 16 * i:462 + 16 * i]
+                if e[4] and le(e, 8, 4) and le(e, 12, 4):
+                    ident = identify_boot(rd.read(le(e, 8, 4) * ss, ss), ss)
+                    if ident:
+                        return ss
+        except Exception:
+            continue
+    return 512
+
+
 def mbr_extend_entry(sec0, slot, new_sectors):
     """Return new sector 0 with the length of entry slot changed to new_sectors. Only the length field changes."""
     if sec0[510:512] != b'\x55\xaa':
